@@ -485,7 +485,8 @@ call(Pid, Request) ->
     catch
         exit:{noproc, _} -> {error, socket_stopping};
         exit:{normal, _} -> {error, socket_stopping};
-        exit:{shutdown, _} -> {error, socket_stopping}
+        exit:{shutdown, _} -> {error, socket_stopping};
+        exit:{{shutdown, _}, _} -> {error, socket_stopping}
     end.
 
 normalize_local_config(

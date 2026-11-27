@@ -21,6 +21,9 @@ lease_owner_cleanup_test_() ->
 dead_listener_port_stops_socket_test_() ->
     test_case(fun dead_listener_port_stops_socket/0).
 
+reopen_while_listener_is_stopping_test_() ->
+    test_case(fun reopen_while_listener_is_stopping/0).
+
 registry_rejects_unexpected_call_test_() ->
     test_case(fun registry_rejects_unexpected_call/0).
 
@@ -275,6 +278,58 @@ dead_listener_port_stops_socket() ->
     end,
     {ok, Replacement} = esock:open(Options),
     ok = esock:release(Replacement).
+
+%% A stopping listener is still the registry's socket for its port until
+%% the registry sees it go down. Opening that port in the meantime must
+%% start a replacement rather than crash the registry, which would take
+%% every other listener down with it.
+reopen_while_listener_is_stopping() ->
+    Port = free_port(),
+    Options = #{local_addrs => [?LOOPBACK], local_port => Port},
+    {ok, Unrelated} = esock:open(#{local_addrs => [?LOOPBACK], local_port => 0}),
+    {ok, Socket} = esock:open(Options),
+    SocketPid = esock:socket_id(Socket),
+    Registry = whereis(esock_registry),
+    SocketSupervisor = whereis(esock_socket_sup),
+    {links, Links} = process_info(SocketPid, links),
+    [ListenerPort] = [Link || Link <- Links, is_port(Link)],
+    ok = sys:suspend(SocketPid),
+    SocketPid ! {'EXIT', ListenerPort, closed},
+    Parent = self(),
+    Opener = spawn(fun() ->
+        Parent ! {reopened, self(), catch esock:open(Options)},
+        receive
+            stop -> ok
+        end
+    end),
+    ok = wait_until(fun() -> acquire_queued(SocketPid) end),
+    ok = sys:resume(SocketPid),
+    Reopened =
+        receive
+            {reopened, Opener, Result} -> Result
+        after ?TIMEOUT ->
+            error(reopen_timeout)
+        end,
+    ?assertMatch({ok, _}, Reopened),
+    {ok, Replacement} = Reopened,
+    ?assertNotEqual(SocketPid, esock:socket_id(Replacement)),
+    ?assertEqual(Registry, whereis(esock_registry)),
+    ?assertEqual(SocketSupervisor, whereis(esock_socket_sup)),
+    ?assert(is_process_alive(esock:socket_id(Unrelated))),
+    ok = esock:release(Replacement),
+    Opener ! stop,
+    ok = esock:release(Unrelated).
+
+%% Whether a call to acquire a lease is waiting in the socket's mailbox.
+acquire_queued(SocketPid) ->
+    {messages, Messages} = process_info(SocketPid, messages),
+    lists:any(
+        fun
+            ({'$gen_call', _From, {acquire, _Owner, _Config}}) -> true;
+            (_Message) -> false
+        end,
+        Messages
+    ).
 
 registry_rejects_unexpected_call() ->
     Registry = whereis(esock_registry),
