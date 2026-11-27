@@ -81,6 +81,12 @@ awaiting_accept_does_not_consume_the_backlog_test_() ->
 infinite_pending_timeout_test_() ->
     test_case(fun infinite_pending_timeout/0).
 
+late_registration_gets_a_fresh_accept_window_test_() ->
+    test_case(fun late_registration_gets_a_fresh_accept_window/0).
+
+unaccepted_association_is_closed_after_the_handoff_wait_test_() ->
+    test_case(fun unaccepted_association_is_closed_after_the_handoff_wait/0).
+
 overlapping_peer_registration_test_() ->
     test_case(fun overlapping_peer_registration/0).
 
@@ -790,6 +796,58 @@ infinite_pending_timeout() ->
     {Pending, _Info} = receive_pending(Peer),
     {ok, Assoc} = esock:accept(Socket, Pending, self()),
     close_all([Assoc], [Client], Socket).
+
+%% A registration that collects a waiting association gets a whole
+%% pending_timeout to accept it, not what is left of the backlog wait.
+%% The accept below comes after the backlog wait would have run out.
+late_registration_gets_a_fresh_accept_window() ->
+    Wait = 600,
+    ListenPort = free_port(),
+    ClientPort = free_port(),
+    {ok, Socket} = esock:open(#{
+        local_addrs => [?LOOPBACK],
+        local_port => ListenPort,
+        pending_timeout => Wait
+    }),
+    {ok, Client} = client_socket(ClientPort),
+    _AssocId = connect_client(Client, ListenPort),
+    ok = wait_for_backlog(Socket, 1),
+    timer:sleep(Wait * 2 div 3),
+    {ok, Peer} = esock:register_peer(Socket, #{
+        remote_addrs => [?LOOPBACK],
+        remote_port => ClientPort
+    }),
+    {Pending, _Info} = receive_pending(Peer),
+    timer:sleep(Wait * 2 div 3),
+    {ok, Assoc} = esock:accept(Socket, Pending, self()),
+    close_all([Assoc], [Client], Socket).
+
+%% An acceptor that never calls accept/3 does not hold the association
+%% forever. The listener closes it once the handoff wait runs out, and a
+%% late accept finds nothing to take.
+unaccepted_association_is_closed_after_the_handoff_wait() ->
+    Wait = 200,
+    ListenPort = free_port(),
+    ClientPort = free_port(),
+    {ok, Socket} = esock:open(#{
+        local_addrs => [?LOOPBACK],
+        local_port => ListenPort,
+        pending_timeout => Wait
+    }),
+    {ok, Peer} = esock:register_peer(Socket, #{
+        remote_addrs => [?LOOPBACK],
+        remote_port => ClientPort
+    }),
+    {ok, Client} = client_socket(ClientPort),
+    _AssocId = connect_client(Client, ListenPort),
+    {Pending, _Info} = receive_pending(Peer),
+    ?assertMatch(
+        {ok, {_, _, [], #sctp_shutdown_event{}}},
+        sctp_recv(Client, 10 * Wait)
+    ),
+    ?assertEqual({error, not_found}, esock:accept(Socket, Pending, self())),
+    ok = gen_sctp:close(Client),
+    ok = esock:release(Socket).
 
 overlapping_peer_registration() ->
     ListenPort = free_port(),

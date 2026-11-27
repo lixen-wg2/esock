@@ -129,6 +129,13 @@ receive
 end.
 ```
 
+The acceptor must call `esock:accept/3` within `pending_timeout` of the setup
+message, or within 10 seconds when `pending_timeout` is `infinity`. The wait
+starts when the setup message is sent, so a registration that collects an
+association from the backlog gets the whole period. An association that is
+not accepted in time is closed, and `esock:accept/3` then returns
+`{error, not_found}`.
+
 Active SCTP messages are delivered directly to the association owner. Decode
 them without exposing the internal association representation:
 

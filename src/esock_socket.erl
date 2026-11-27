@@ -48,6 +48,10 @@
     remote_port :: inet:port_number() | any
 }).
 
+-type pending_phase() :: unmatched | dispatched.
+%% Which wait a pending association's timer belongs to. An entry is
+%% unmatched until a registration claims it, and dispatched afterwards.
+
 -record(pending, {
     ref :: reference(),
     socket :: backend_socket(),
@@ -447,8 +451,8 @@ handle_info(
     #state{socket = {socket, Socket}} = State0
 ) ->
     {noreply, handle_socket_message(Message, State0)};
-handle_info({pending_timeout, PendingRef}, State0) ->
-    {noreply, drop_pending(PendingRef, State0)};
+handle_info({pending_timeout, PendingRef, Phase}, State0) ->
+    {noreply, pending_timed_out(PendingRef, Phase, State0)};
 handle_info(
     {'EXIT', Socket, Reason},
     #state{socket = {gen_sctp, Socket}} = State
@@ -857,7 +861,11 @@ dispatch(Route, Pending0, State0) ->
             Route#route.ref,
             {association, SocketRef, Pending0#pending.ref, Info}
         },
+    cancel_timer(Pending0#pending.timer),
     Pending = Pending0#pending{
+        timer = start_pending_timer(
+            handoff_timeout(State0#state.config), Pending0#pending.ref, dispatched
+        ),
         peer_ref = Route#route.ref,
         acceptor = Route#route.acceptor,
         monitor = Route#route.monitor,
@@ -1183,7 +1191,7 @@ complete_connect(AssocSocket, Change, Info, Connect, State0) ->
 queue_incoming(AssocSocket, Change, Info, State0) ->
     PendingRef = make_ref(),
     Timeout = maps:get(pending_timeout, State0#state.config),
-    Timer = start_pending_timer(Timeout, PendingRef),
+    Timer = start_pending_timer(Timeout, PendingRef, unmatched),
     Pending = #pending{
         ref = PendingRef,
         socket = AssocSocket,
@@ -1528,10 +1536,45 @@ maybe_demonitor(Monitor) ->
     erlang:demonitor(Monitor, [flush]),
     ok.
 
-start_pending_timer(infinity, _PendingRef) ->
+-spec start_pending_timer(pos_integer() | infinity, reference(), pending_phase()) ->
+    reference() | undefined.
+start_pending_timer(infinity, _PendingRef, _Phase) ->
     undefined;
-start_pending_timer(Timeout, PendingRef) ->
-    erlang:send_after(Timeout, self(), {pending_timeout, PendingRef}).
+start_pending_timer(Timeout, PendingRef, Phase) ->
+    erlang:send_after(Timeout, self(), {pending_timeout, PendingRef, Phase}).
+
+-doc """
+Evict an association whose wait has run out, if that wait still applies.
+
+A backlog timer that fires at the same moment a registration collects the
+association is already in the mailbox when the handoff timer replaces it.
+Both name the same pending entry, so cancelling cannot tell them apart and
+the phase has to: once an association has been dispatched, only the
+handoff timer may evict it.
+""".
+-spec pending_timed_out(reference(), pending_phase(), #state{}) -> #state{}.
+pending_timed_out(PendingRef, unmatched, State) ->
+    case maps:get(PendingRef, State#state.pending, undefined) of
+        #pending{peer_ref = undefined} -> drop_pending(PendingRef, State);
+        _Dispatched -> State
+    end;
+pending_timed_out(PendingRef, dispatched, State) ->
+    drop_pending(PendingRef, State).
+
+-doc """
+How long an acceptor may take to call `accept/3`.
+
+The acceptor has already been told about the association, and accepting
+it is a local call, so unlike the wait for a registration this is never
+unbounded. A peeled socket would otherwise be held for the lifetime of
+the listener.
+""".
+-spec handoff_timeout(config()) -> pos_integer().
+handoff_timeout(Config) ->
+    case maps:get(pending_timeout, Config) of
+        infinity -> ?DEFAULT_PENDING_TIMEOUT;
+        Timeout -> Timeout
+    end.
 
 cancel_timer(undefined) ->
     ok;
@@ -1690,6 +1733,46 @@ pending_assignment_is_fifo(Socket) ->
         error(pending_not_dispatched)
     end.
 
+%% The backlog timer and the handoff timer name the same pending entry.
+%% A backlog timer that fires just as a registration collects the
+%% association is already in the mailbox when dispatch cancels it, so the
+%% listener has to decide on the phase rather than on the reference.
+stale_backlog_timeout_does_not_evict_a_dispatched_association_test() ->
+    with_test_socket(fun stale_backlog_timeout_does_not_evict_a_dispatched_association/1).
+
+stale_backlog_timeout_does_not_evict_a_dispatched_association(Socket) ->
+    with_test_association(Socket, fun(PendingRef, State) ->
+        Dispatched = maps:get(PendingRef, State#state.pending),
+        Claimed = State#state{
+            pending = #{
+                PendingRef => Dispatched#pending{
+                    peer_ref = make_ref(),
+                    acceptor = self(),
+                    lease = make_ref()
+                }
+            },
+            pending_order = queue:new(),
+            unmatched_count = 0
+        },
+        ?assertEqual(Claimed, pending_timed_out(PendingRef, unmatched, Claimed)),
+        Evicted = pending_timed_out(PendingRef, dispatched, Claimed),
+        ?assertEqual(#{}, Evicted#state.pending),
+        ?assertEqual(0, Evicted#state.unmatched_count)
+    end).
+
+%% An association nobody has claimed is still evicted when its backlog
+%% wait runs out, which is the case the phase must not disable.
+backlog_timeout_evicts_an_unmatched_association_test() ->
+    with_test_socket(fun backlog_timeout_evicts_an_unmatched_association/1).
+
+backlog_timeout_evicts_an_unmatched_association(Socket) ->
+    with_test_association(Socket, fun(PendingRef, State) ->
+        Evicted = pending_timed_out(PendingRef, unmatched, State),
+        ?assertEqual(#{}, Evicted#state.pending),
+        ?assertEqual([], queue:to_list(Evicted#state.pending_order)),
+        ?assertEqual(0, Evicted#state.unmatched_count)
+    end).
+
 conflicting_connect_ignores_canceled_test() ->
     RemoteAddrs = [{127, 0, 0, 1}],
     RemotePort = 3868,
@@ -1718,6 +1801,35 @@ test_state(Socket) ->
         local_port = 0,
         pending_order = queue:new()
     }.
+
+%% A state holding one unmatched association, on a socket of its own so
+%% that evicting it closes the association rather than the listener.
+with_test_association(Socket, Fun) ->
+    {ok, AssocSocket} = socket:open(inet, dgram, udp),
+    PendingRef = make_ref(),
+    Pending = #pending{
+        ref = PendingRef,
+        socket = {socket, AssocSocket},
+        assoc_id = 0,
+        info = #{
+            local_addrs => [{127, 0, 0, 1}],
+            local_port => 0,
+            remote_addrs => [{127, 0, 0, 1}],
+            remote_port => 3868,
+            inbound_streams => 0,
+            outbound_streams => 0
+        }
+    },
+    State = (test_state(Socket))#state{
+        pending = #{PendingRef => Pending},
+        pending_order = queue:from_list([PendingRef]),
+        unmatched_count = 1
+    },
+    try
+        Fun(PendingRef, State)
+    after
+        _ = socket:close(AssocSocket)
+    end.
 
 test_connect() ->
     #connect{
