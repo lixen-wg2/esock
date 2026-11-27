@@ -739,9 +739,13 @@ sndrcvinfo_record(Info, DefaultAssocId) ->
         assoc_id = maps:get(assoc_id, Info, default_assoc_id(DefaultAssocId))
     }.
 
-notification_record(#{type := assoc_change} = Notification) ->
+%% Every field a notification does not carry has a documented default,
+%% except the association state, which cannot be invented. An
+%% assoc_change without one is passed through by the last clause rather
+%% than reported as a record that claims a state the kernel never sent.
+notification_record(#{type := assoc_change, state := State} = Notification) ->
     #sctp_assoc_change{
-        state = assoc_state(maps:get(state, Notification)),
+        state = assoc_state(State),
         error = maps:get(error, Notification, 0),
         outbound_streams = maps:get(outbound_streams, Notification, 0),
         inbound_streams = maps:get(inbound_streams, Notification, 0),
