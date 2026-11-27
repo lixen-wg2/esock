@@ -32,7 +32,32 @@
 ]).
 
 -ifdef(TEST).
--export([test_unmatched/1]).
+%% Decision logic reached by property tests without opening a socket.
+-export([
+    normalize_address/1,
+    normalize_addresses/1,
+    same_family/1,
+    valid_socket_options/1,
+    normalize_peer/3,
+    normalize_connect/4,
+    compatible/2,
+    canonical_socket_options/1,
+    ports_overlap/2,
+    addresses_overlap/2,
+    routes_overlap/2,
+    route_matches/2,
+    port_matches/2,
+    address_matches/2,
+    conflicting_route/2,
+    take_matching_route/2,
+    take_first/2,
+    take_last/2,
+    handoff_timeout/1,
+    test_route/2,
+    test_route_ref/1,
+    test_route_selection/1,
+    test_unmatched/1
+]).
 -endif.
 
 -define(DEFAULT_PENDING_TIMEOUT, 10000).
@@ -1686,6 +1711,26 @@ close_socket({socket, Socket}) ->
     esock_socket_api:close(Socket).
 
 -ifdef(TEST).
+-spec test_route([inet:ip_address()] | any, inet:port_number() | any) -> #route{}.
+test_route(RemoteAddrs, RemotePort) ->
+    #route{
+        ref = make_ref(),
+        lease = make_ref(),
+        acceptor = self(),
+        monitor = make_ref(),
+        remote_addrs = RemoteAddrs,
+        remote_port = RemotePort
+    }.
+
+-spec test_route_ref(#route{}) -> reference().
+test_route_ref(#route{ref = Ref}) ->
+    Ref.
+
+-spec test_route_selection(#route{}) ->
+    {[inet:ip_address()] | any, inet:port_number() | any}.
+test_route_selection(#route{remote_addrs = RemoteAddrs, remote_port = RemotePort}) ->
+    {RemoteAddrs, RemotePort}.
+
 %% The number of associations in a running socket's unmatched backlog.
 %% Admission to the backlog is silent, so this is how a test knows that an
 %% association has reached it. The count the cap is checked against must

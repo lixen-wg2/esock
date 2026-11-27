@@ -25,6 +25,28 @@
 
 -export_type([async_info/0, connect_result/0]).
 
+-ifdef(TEST).
+%% Message translation reached by property tests without opening a socket.
+-export([
+    socket_message/2,
+    receive_info/2,
+    notification_record/1,
+    normalize_notification/1,
+    ends_partial_delivery/1,
+    sndrcvinfo_record/2,
+    sndrcvinfo_map/1,
+    initmsg_map/1,
+    associnfo_map/1,
+    send_failed_sent/1,
+    assoc_state/1,
+    names/1,
+    host_to_network_32/1,
+    network_to_host_32/1,
+    reassemble/2,
+    end_of_record/1
+]).
+-endif.
+
 %% socket:sctp_assoc_id/0 is only exported in OTP 29. Keep older OTPs
 %% compilable while supported/0 gates the SCTP socket capabilities at runtime.
 -type assoc_id() :: integer().
