@@ -617,12 +617,51 @@ compatible(New, Existing) ->
         backend,
         local_addrs,
         local_port,
-        socket_options,
         pending_timeout,
         max_pending,
         reject_unmatched
     ],
-    maps:with(Keys, New) =:= maps:with(Keys, Existing).
+    maps:with(Keys, New) =:= maps:with(Keys, Existing) andalso
+        canonical_socket_options(New) =:= canonical_socket_options(Existing).
+
+-doc """
+The settings a lease asks for, independent of how it wrote them down.
+
+Options that write separate settings on the socket can be listed in any
+order, so two leases that list them in a different order ask for the
+same thing. Repeats of one name are kept in order and in full: an SCTP
+struct option such as `sctp_rtoinfo` leaves the fields it does not set
+alone, so an earlier entry can still be in effect after a later one, and
+collapsing the repeats would call two different sockets equal. Options
+with different names that write one setting between them are kept in
+order for the same reason.
+""".
+canonical_socket_options(Config) ->
+    Options = maps:get(socket_options, Config, []),
+    Grouped = lists:foldl(
+        fun(Option, Acc) ->
+            Setting = socket_option_setting(socket_option_name(Option)),
+            maps:update_with(Setting, fun(Listed) -> [Option | Listed] end, [Option], Acc)
+        end,
+        #{},
+        Options
+    ),
+    lists:sort([{Setting, lists:reverse(Listed)} || {Setting, Listed} <- maps:to_list(Grouped)]).
+
+socket_option_name(Option) when is_tuple(Option), tuple_size(Option) > 0 ->
+    element(1, Option);
+socket_option_name(Option) ->
+    Option.
+
+%% The setting an option writes, named after one of the options that
+%% write it. `recbuf` also raises the gen_sctp driver `buffer`, Linux
+%% applies both reuse port options to SO_REUSEPORT, and the delayed SACK
+%% time is also one of the peer address parameters, so in each pair the
+%% order the options are written in can change the socket.
+socket_option_setting(recbuf) -> buffer;
+socket_option_setting(reuseport_lb) -> reuseport;
+socket_option_setting(sctp_delayed_ack_time) -> sctp_peer_addr_params;
+socket_option_setting(Name) -> Name.
 
 -spec open(config()) ->
     {ok, backend_socket(), [inet:ip_address()], inet:port_number()} | {error, term()}.

@@ -15,6 +15,9 @@ ephemeral_sockets_are_distinct_test_() ->
 socket_configuration_conflict_test_() ->
     test_case(fun socket_configuration_conflict/0).
 
+interacting_socket_options_keep_their_order_test_() ->
+    test_case(fun interacting_socket_options_keep_their_order/0).
+
 lease_owner_cleanup_test_() ->
     test_case(fun lease_owner_cleanup/0).
 
@@ -234,6 +237,29 @@ socket_configuration_conflict() ->
             reject_unmatched => true
         })
     ),
+    ok = esock:release(Socket).
+
+%% recbuf also raises the gen_sctp driver buffer, so the order buffer and
+%% recbuf are written in decides the buffer the listener reads with. A
+%% lease that moves an unrelated option shares the socket, while one that
+%% swaps buffer and recbuf asks for a different socket.
+interacting_socket_options_keep_their_order() ->
+    Port = free_port(),
+    Options = #{local_addrs => [?LOOPBACK], local_port => Port},
+    {ok, Socket} = esock:open(Options#{
+        socket_options => [{buffer, 8192}, {sctp_nodelay, true}, {recbuf, 65536}]
+    }),
+    {ok, Reordered} = esock:open(Options#{
+        socket_options => [{sctp_nodelay, true}, {buffer, 8192}, {recbuf, 65536}]
+    }),
+    ?assertEqual(esock:socket_id(Socket), esock:socket_id(Reordered)),
+    ?assertMatch(
+        {error, {socket_option_conflict, _, _}},
+        esock:open(Options#{
+            socket_options => [{recbuf, 65536}, {sctp_nodelay, true}, {buffer, 8192}]
+        })
+    ),
+    ok = esock:release(Reordered),
     ok = esock:release(Socket).
 
 lease_owner_cleanup() ->
