@@ -187,8 +187,8 @@ socket_configuration_conflict() ->
         })
     ),
     ?assertMatch(
-        {error, {socket_option_conflict,
-            #{reject_unmatched := false}, #{reject_unmatched := true}}},
+        {error,
+            {socket_option_conflict, #{reject_unmatched := false}, #{reject_unmatched := true}}},
         esock:open(#{
             local_addrs => [?LOOPBACK],
             local_port => Port,
@@ -395,8 +395,10 @@ peeled_close_notifies_peer(Backend) ->
     {Pending, _Info} = receive_pending(Peer),
     {ok, Assoc} = esock:accept(Socket, Pending, self()),
     ok = esock:close(Assoc),
-    ?assertMatch({ok, {_, _, [], #sctp_shutdown_event{}}},
-        sctp_recv(Client, ?TIMEOUT)),
+    ?assertMatch(
+        {ok, {_, _, [], #sctp_shutdown_event{}}},
+        sctp_recv(Client, ?TIMEOUT)
+    ),
     ok = gen_sctp:close(Client),
     ok = esock:release(Socket).
 
@@ -460,8 +462,10 @@ explicit_listener() ->
     ListenPort = free_port(),
     ClientPort = free_port(),
     {ok, Socket} = esock:open(#{
-        local_addrs => [?LOOPBACK], local_port => ListenPort,
-        start_listening => false, reject_unmatched => true
+        local_addrs => [?LOOPBACK],
+        local_port => ListenPort,
+        start_listening => false,
+        reject_unmatched => true
     }),
     {ok, ClosedClient} = client_socket(free_port()),
     assert_cannot_connect(ClosedClient, ListenPort),
@@ -487,11 +491,15 @@ shared_listener_lease() ->
 shared_listener_lease(Backend) ->
     ListenPort = free_port(),
     {ok, Socket1} = esock:open(#{
-        backend => Backend, local_addrs => [?LOOPBACK], local_port => ListenPort,
+        backend => Backend,
+        local_addrs => [?LOOPBACK],
+        local_port => ListenPort,
         start_listening => false
     }),
     {ok, Socket2} = esock:open(#{
-        backend => Backend, local_addrs => [?LOOPBACK], local_port => ListenPort,
+        backend => Backend,
+        local_addrs => [?LOOPBACK],
+        local_port => ListenPort,
         start_listening => true
     }),
     ?assertEqual(esock:socket_id(Socket1), esock:socket_id(Socket2)),
@@ -512,13 +520,16 @@ reject_unmatched_association() ->
     ListenPort = free_port(),
     ClientPort = free_port(),
     {ok, Socket} = esock:open(#{
-        local_addrs => [?LOOPBACK], local_port => ListenPort,
+        local_addrs => [?LOOPBACK],
+        local_port => ListenPort,
         reject_unmatched => true
     }),
     {ok, Client} = client_socket(ClientPort),
     _AssocId = connect_client(Client, ListenPort),
-    ?assertMatch({ok, {_, _, [], #sctp_shutdown_event{}}},
-        sctp_recv(Client, ?TIMEOUT)),
+    ?assertMatch(
+        {ok, {_, _, [], #sctp_shutdown_event{}}},
+        sctp_recv(Client, ?TIMEOUT)
+    ),
     {ok, Peer} = esock:register_peer(Socket, #{
         remote_addrs => [?LOOPBACK], remote_port => ClientPort
     }),
@@ -534,8 +545,7 @@ reject_unmatched_association() ->
 assert_cannot_connect(Client, Port) ->
     case gen_sctp:connect(Client, ?LOOPBACK, Port, [], 500) of
         {ok, #sctp_assoc_change{state = comm_up}} -> error(unexpected_connection);
-        {ok, {_, _, _, #sctp_assoc_change{state = comm_up}}} ->
-            error(unexpected_connection);
+        {ok, {_, _, _, #sctp_assoc_change{state = comm_up}}} -> error(unexpected_connection);
         _ -> ok
     end.
 
@@ -1094,13 +1104,11 @@ invalid_socket_options() ->
         invalid_esock_call(open, [#{pending_timeout => 0}])
     ),
     ?assertMatch(
-        {error, {invalid_socket_options,
-            #{start_listening := invalid, reject_unmatched := false}}},
+        {error, {invalid_socket_options, #{start_listening := invalid, reject_unmatched := false}}},
         invalid_esock_call(open, [#{start_listening => invalid}])
     ),
     ?assertMatch(
-        {error, {invalid_socket_options,
-            #{start_listening := true, reject_unmatched := invalid}}},
+        {error, {invalid_socket_options, #{start_listening := true, reject_unmatched := invalid}}},
         invalid_esock_call(open, [#{reject_unmatched => invalid}])
     ),
     {ok, Socket} = esock:open(#{local_addrs => [?LOOPBACK], local_port => free_port()}),
