@@ -132,6 +132,9 @@ invalid_socket_options_test_() ->
 unleased_socket_releases_its_port_test_() ->
     {timeout, 10, test_case(fun unleased_socket_releases_its_port/0)}.
 
+port_in_use_test_() ->
+    test_case(fun port_in_use/0).
+
 test_case(Test) ->
     {setup, fun setup/0, fun teardown/1, fun(_State) -> Test end}.
 
@@ -147,6 +150,18 @@ setup() ->
 
 teardown(_State) ->
     ok = application:stop(esock).
+
+%% A caller that cannot have the port it asked for is told why by the
+%% operating system, not how esock supervises the socket it could not
+%% start. The reason has to be matchable for a caller to retry or fail.
+port_in_use() ->
+    {ok, Taken} = gen_sctp:open([{ip, ?LOOPBACK}, {port, 0}]),
+    {ok, Port} = inet:port(Taken),
+    ?assertMatch(
+        {error, {open, eaddrinuse}},
+        esock:open(#{local_addrs => [?LOOPBACK], local_port => Port})
+    ),
+    ok = gen_sctp:close(Taken).
 
 %% A socket that is started but never leased has nothing that will ever
 %% release it, so it stops by itself. Otherwise a caller that fails

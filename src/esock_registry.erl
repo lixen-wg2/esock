@@ -86,8 +86,16 @@ start_socket(Key, Config, Owner, State0) ->
                     {reply, Error, remove_key(Key, State)}
             end;
         {error, Reason} ->
-            {reply, {error, Reason}, State0}
+            {reply, {error, start_reason(Reason)}, State0}
     end.
+
+%% supervisor:start_child/2 answers {Reason, ChildSpec} when the child's
+%% init fails. The caller asked to open a socket, so it is told why that
+%% did not work and not how the socket is supervised.
+start_reason({Reason, Child}) when is_tuple(Child), element(1, Child) =:= child ->
+    Reason;
+start_reason(Reason) ->
+    Reason.
 
 remove_pid(Pid, #state{sockets = Sockets} = State) ->
     Keys = [Key || {Key, {SocketPid, _}} <- maps:to_list(Sockets), SocketPid =:= Pid],
