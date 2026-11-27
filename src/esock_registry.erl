@@ -79,6 +79,10 @@ start_socket(Key, Config, Owner, State0) ->
                 {ok, _} = Reply ->
                     {reply, Reply, State};
                 {error, _} = Error ->
+                    %% The socket holds no lease, so nothing will ever
+                    %% release it. Stop it here rather than leave the port
+                    %% bound by a process the registry no longer knows.
+                    ok = esock_socket:stop(Pid),
                     {reply, Error, remove_key(Key, State)}
             end;
         {error, Reason} ->

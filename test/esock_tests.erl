@@ -129,6 +129,9 @@ unsupported_socket_backend_test_() ->
 invalid_socket_options_test_() ->
     test_case(fun invalid_socket_options/0).
 
+unleased_socket_releases_its_port_test_() ->
+    {timeout, 10, test_case(fun unleased_socket_releases_its_port/0)}.
+
 test_case(Test) ->
     {setup, fun setup/0, fun teardown/1, fun(_State) -> Test end}.
 
@@ -144,6 +147,23 @@ setup() ->
 
 teardown(_State) ->
     ok = application:stop(esock).
+
+%% A socket that is started but never leased has nothing that will ever
+%% release it, so it stops by itself. Otherwise a caller that fails
+%% between starting and acquiring would leave the port bound by a process
+%% nothing refers to, and the port could never be opened again.
+unleased_socket_releases_its_port() ->
+    Port = free_port(),
+    Options = #{local_addrs => [?LOOPBACK], local_port => Port},
+    {ok, _Key, Config} = esock_socket:normalize_config(Options),
+    {ok, Pid} = esock_socket_sup:start_socket(Config),
+    Monitor = erlang:monitor(process, Pid),
+    receive
+        {'DOWN', Monitor, process, Pid, _Reason} -> ok
+    after 5000 -> error(unleased_socket_was_retained)
+    end,
+    {ok, Socket} = esock:open(Options),
+    ok = esock:release(Socket).
 
 shared_socket() ->
     Port = free_port(),

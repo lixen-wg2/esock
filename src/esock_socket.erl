@@ -13,6 +13,7 @@
     normalize_config/1,
     acquire/3,
     release/2,
+    stop/1,
     listen/3,
     socknames/1,
     register_peer/4,
@@ -185,6 +186,21 @@ acquire(Pid, Owner, Config) ->
 release(Pid, Lease) ->
     call(Pid, {release, Lease}).
 
+-doc """
+Stop a socket that holds no lease, releasing its port immediately.
+
+Used when a socket was started but could not be leased. Waiting for the
+unused socket linger would keep the port bound after the registry has
+already forgotten it.
+""".
+-spec stop(pid()) -> ok.
+stop(Pid) ->
+    try
+        gen_server:stop(Pid, normal, ?STOP_LINGER)
+    catch
+        exit:_Reason -> ok
+    end.
+
 listen(Pid, Lease, Enabled) ->
     call(Pid, {listen, Lease, Enabled}).
 
@@ -219,7 +235,10 @@ init(Config) ->
                 pending_order = queue:new(),
                 listening = maps:get(start_listening, Config)
             },
-            {ok, rearm(State)};
+            %% A socket that is never leased stops by itself, so a caller
+            %% that fails between start and acquire cannot leave the port
+            %% bound by a process nothing refers to.
+            {ok, maybe_schedule_stop(rearm(State))};
         {error, Reason} ->
             {stop, Reason}
     end.
