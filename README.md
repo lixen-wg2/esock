@@ -49,6 +49,14 @@ metadata. The `socket` backend accepts positive Active-N values; the negative
 counter adjustments supported by `gen_sctp` are not part of esock's portable
 API.
 
+`socket:recvmsg/5` returns at most one read buffer at a time and marks only
+the last piece of a message with `eor`, so a message larger than that buffer
+arrives in pieces. The backend joins them before delivering the message, and
+a piece costs no Active-N credit, so credit counts whole messages on both
+backends. If SCTP then reports that it has abandoned the message, or that the
+association was lost or restarted, the held pieces are discarded instead of
+being joined to the next message.
+
 ## Basic use
 
 Start the application and acquire a listening socket:

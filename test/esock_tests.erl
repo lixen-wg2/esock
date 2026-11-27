@@ -129,6 +129,12 @@ socket_backend_multiple_outgoing_associations_test_() ->
 socket_backend_active_n_test_() ->
     socket_test_case(fun socket_backend_active_n/0).
 
+split_record_costs_one_credit_test_() ->
+    test_case(fun split_record_costs_one_credit/0).
+
+socket_split_record_costs_one_credit_test_() ->
+    socket_test_case(fun() -> split_record_costs_one_credit(socket) end).
+
 socket_backend_reactivation_test_() ->
     socket_test_case(fun socket_backend_reactivation/0).
 
@@ -1239,6 +1245,45 @@ socket_backend_active_n() ->
     end,
     close_all([Assoc], [Client], Socket).
 
+split_record_costs_one_credit() ->
+    split_record_costs_one_credit(gen_sctp).
+
+%% One Active-N credit pays for one whole message, however many reads it
+%% takes. A message larger than the 8 KB the socket backend reads at a
+%% time is delivered joined, the owner is told the association is
+%% passive, and the next message waits for another credit.
+split_record_costs_one_credit(Backend) ->
+    ListenPort = free_port(),
+    ClientPort = free_port(),
+    {ok, Socket} = esock:open(#{
+        backend => Backend,
+        local_addrs => [?LOOPBACK],
+        local_port => ListenPort
+    }),
+    {ok, Peer} = esock:register_peer(Socket, #{
+        remote_addrs => [?LOOPBACK],
+        remote_port => ClientPort
+    }),
+    {ok, Client} = client_socket(ClientPort),
+    AssocId = connect_client(Client, ListenPort),
+    {Pending, _Info} = receive_pending(Peer),
+    {ok, Assoc} = esock:accept(Socket, Pending, self()),
+    AssocSocket = maps:get(socket, esock:association_info(Assoc)),
+    First = rand:bytes(100000),
+    Second = rand:bytes(100000),
+    ok = esock:activate(Assoc, 1),
+    ok = client_send(Client, AssocId, 79, First),
+    {ok, {data, #{ppid := 79}, FirstReceived}} = receive_data(Assoc),
+    ?assert(FirstReceived =:= First),
+    ok = receive_passive(AssocSocket),
+    ok = client_send(Client, AssocId, 80, Second),
+    ?assertNot(receives_data(Assoc, 100)),
+    ok = esock:activate(Assoc, 1),
+    {ok, {data, #{ppid := 80}, SecondReceived}} = receive_data(Assoc),
+    ?assert(SecondReceived =:= Second),
+    ok = receive_passive(AssocSocket),
+    close_all([Assoc], [Client], Socket).
+
 socket_backend_reactivation() ->
     ListenPort = free_port(),
     ClientPort = free_port(),
@@ -1457,6 +1502,25 @@ decode_or_receive(Assoc, Decoder, Backend, Socket, Message) ->
     case Decoder(Assoc, Message) of
         ignore -> receive_decoded(Assoc, Decoder, Backend, Socket);
         Decoded -> Decoded
+    end.
+
+%% Whether the owner is handed any data within Timeout.
+receives_data(Assoc, Timeout) ->
+    receive
+        Message ->
+            case esock:decode(Assoc, Message) of
+                {ok, {data, _Metadata, _Payload}} -> true;
+                _Other -> receives_data(Assoc, Timeout)
+            end
+    after Timeout ->
+        false
+    end.
+
+receive_passive(AssocSocket) ->
+    receive
+        {sctp_passive, AssocSocket} -> ok
+    after ?TIMEOUT ->
+        error(passive_timeout)
     end.
 
 %% Admission to the backlog is silent, so wait until the listener reports

@@ -60,6 +60,7 @@
 }.
 
 -define(RECV_STATE(Socket), {?MODULE, recv_state, Socket}).
+-define(PARTIAL_RECORD(Socket), {?MODULE, partial_record, Socket}).
 -define(RECV_CTRL_SIZE, 1024).
 
 -spec open(
@@ -189,6 +190,7 @@ socket_names(Socket, ConfiguredAddrs, ConfiguredPort) ->
 -spec close(socket:socket()) -> result().
 close(Socket) ->
     erase(?RECV_STATE(Socket)),
+    erase(?PARTIAL_RECORD(Socket)),
     case socket:close(Socket) of
         ok -> ok;
         {error, closed} -> ok;
@@ -516,9 +518,107 @@ decode_recv_result(Socket, AssocId, Message) when is_map(Message) ->
 
 -spec consume_message(socket:socket(), assoc_id(), socket:msg_recv()) -> decode_result().
 consume_message(Socket, AssocId, Message) ->
-    Result = association_message(Message, AssocId),
-    consume_credit(Socket),
-    Result.
+    case reassemble(Socket, Message) of
+        {ok, Complete} ->
+            Result = association_message(Complete, AssocId),
+            consume_credit(Socket),
+            Result;
+        partial ->
+            resume_partial(Socket),
+            ignore
+    end.
+
+-doc """
+Join the pieces of one SCTP message back together.
+
+SCTP is message oriented, but `socket:recvmsg/5` returns at most one read
+buffer at a time and marks only the last piece of a message with `eor`. A
+piece without `eor` is a fragment of a larger message: delivering it would
+hand a protocol decoder a truncated message, so it is held until the
+record ends. The first piece carries the address and send parameters for
+the whole message.
+""".
+-spec reassemble(socket:socket(), socket:msg_recv()) ->
+    {ok, socket:msg_recv()} | partial.
+reassemble(Socket, #{notification := Notification} = Message) ->
+    case ends_partial_delivery(normalize_notification(Notification)) of
+        true -> erase(?PARTIAL_RECORD(Socket));
+        false -> ok
+    end,
+    {ok, Message};
+reassemble(Socket, #{iov := IOV} = Message) ->
+    case {erase(?PARTIAL_RECORD(Socket)), end_of_record(Message)} of
+        {undefined, true} ->
+            {ok, Message};
+        {undefined, false} ->
+            put(?PARTIAL_RECORD(Socket), {Message, [IOV]}),
+            partial;
+        {{First, Pieces}, true} ->
+            {ok, First#{iov => lists:append(lists:reverse([IOV | Pieces]))}};
+        {{First, Pieces}, false} ->
+            put(?PARTIAL_RECORD(Socket), {First, [IOV | Pieces]}),
+            partial
+    end;
+reassemble(_Socket, Message) ->
+    {ok, Message}.
+
+%% A message whose flags are not reported is treated as complete, which
+%% keeps the behaviour of releases that do not return them.
+-spec end_of_record(socket:msg_recv()) -> boolean().
+end_of_record(#{flags := Flags}) -> lists:member(eor, Flags);
+end_of_record(_Message) -> true.
+
+-doc """
+Whether a notification means the message being delivered will not arrive.
+
+SCTP aborts a partial delivery when it cannot finish the message it had
+started handing up, and an association that is lost or restarted ends it
+the same way. The buffered pieces belong to that message, so keeping
+them would prepend them to the next complete record.
+""".
+-spec ends_partial_delivery(term()) -> boolean().
+ends_partial_delivery(#{type := partial_delivery_event, indication := Indication}) ->
+    Indication =:= partial_delivery_aborted;
+ends_partial_delivery(#{type := partial_delivery_event}) ->
+    true;
+ends_partial_delivery(#{type := assoc_change, state := comm_up}) ->
+    false;
+ends_partial_delivery(#{type := assoc_change}) ->
+    true;
+ends_partial_delivery(_Notification) ->
+    false.
+
+-doc """
+A notification as the decoder expects it, however OTP encoded it.
+
+The OTP 29 socket NIF reports a partial delivery event with the type
+`partial_delivery`, while `socket` documents `partial_delivery_event`,
+and both give the indication as the kernel's number. The sockets API
+defines one indication, `SCTP_PARTIAL_DELIVERY_ABORTED`, and kernels
+number it differently, so any number means that the delivery was
+aborted.
+""".
+-spec normalize_notification(term()) -> term().
+normalize_notification(#{type := partial_delivery} = Notification) ->
+    normalize_notification(Notification#{type := partial_delivery_event});
+normalize_notification(
+    #{type := partial_delivery_event, indication := Indication} = Notification
+) when is_integer(Indication) ->
+    Notification#{indication := partial_delivery_aborted};
+normalize_notification(Notification) ->
+    Notification.
+
+%% Active-N credit counts messages, not reads, so a fragment re-arms the
+%% receive without spending any.
+-spec resume_partial(socket:socket()) -> ok.
+resume_partial(Socket) ->
+    case get(?RECV_STATE(Socket)) of
+        State when is_map(State) ->
+            _ = continue_receive(Socket, State),
+            ok;
+        _ ->
+            ok
+    end.
 
 -spec association_message(socket:msg_recv(), assoc_id()) -> decode_result().
 association_message(Message, AssocId) ->
@@ -608,7 +708,8 @@ receive_error(Socket, AssocId, Reason) ->
     | ignore.
 socket_message(#{notification := Notification} = Message, _DefaultAssocId) ->
     {RemoteAddr, RemotePort} = remote(Message),
-    {ok, {event, RemoteAddr, RemotePort, notification_record(Notification)}};
+    Event = notification_record(normalize_notification(Notification)),
+    {ok, {event, RemoteAddr, RemotePort, Event}};
 socket_message(#{iov := IOV, ctrl := Ctrl} = Message, DefaultAssocId) ->
     {RemoteAddr, RemotePort} = remote(Message),
     Info = receive_info(Ctrl, DefaultAssocId),
