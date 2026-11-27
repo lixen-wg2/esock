@@ -202,12 +202,20 @@ Distinct fixed remote ports can be registered on the same socket:
 ```
 
 Overlapping registrations are rejected. For example, a wildcard registration
-cannot coexist with a fixed registration that it could also match. This keeps
-association assignment deterministic.
+cannot coexist with a fixed registration that it could also match.
 
-If a multihomed association matches more than one registered peer, esock closes
-it and logs a warning. It does not assign the association based on registration
-order.
+That check compares *configured* address sets, while association routing
+compares a configured set against the addresses a peer actually announces.
+The two are not equivalent, so accepting a registration does not by itself
+guarantee it can be served. Registrations for `[A]` and `[B]` on the same
+remote port do not overlap, but one multihomed peer announcing both `A` and
+`B` matches both of them.
+
+When that happens esock closes the association and logs a warning naming
+every registration that matched. It does not assign the association based on
+registration order: handing a peer to one of two possible owners could route
+its traffic to an unrelated endpoint. Register such a peer once, with all of
+its addresses, rather than once per address.
 
 ## Outgoing associations
 

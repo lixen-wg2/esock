@@ -1207,11 +1207,26 @@ queue_incoming(AssocSocket, Change, Info, State0) ->
                 Pending,
                 State0#state{pending = PendingMap, routes = Routes}
             );
-        {error, ambiguous_peer} ->
+        {error, {ambiguous_peer, Matching}} ->
             cancel_timer(Timer),
             logger:warning(
-                "Dropping ambiguous SCTP association from ~p:~p",
-                [maps:get(remote_addrs, Info), maps:get(remote_port, Info)]
+                "Dropping SCTP association from ~p:~p: it matches ~p registered "
+                "peers ~p, so esock cannot tell which one owns it. A multihomed "
+                "peer announcing addresses from more than one registration must "
+                "be registered once with all of its addresses.",
+                [
+                    maps:get(remote_addrs, Info),
+                    maps:get(remote_port, Info),
+                    length(Matching),
+                    [
+                        #{
+                            peer_ref => Route#route.ref,
+                            remote_addrs => Route#route.remote_addrs,
+                            remote_port => Route#route.remote_port
+                        }
+                     || Route <- Matching
+                    ]
+                ]
             ),
             close_socket(AssocSocket),
             State0;
@@ -1333,11 +1348,14 @@ make_assoc({Backend, Socket}, AssocId, Info) ->
         outbound_streams = maps:get(outbound_streams, Info)
     }.
 
+%% An association that several registrations could own is reported with
+%% all of them, so the caller can say which registrations collided rather
+%% than only that something did.
 take_matching_route(Info, Routes) ->
     case [Route || Route <- Routes, route_matches(Route, Info)] of
         [] -> false;
         [#route{ref = Ref}] -> take_route(Ref, Routes);
-        _ -> {error, ambiguous_peer}
+        Matching -> {error, {ambiguous_peer, Matching}}
     end.
 
 take_connect_by_assoc_id(AssocId, Connects) ->
