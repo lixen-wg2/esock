@@ -93,9 +93,9 @@ defaults to 10 seconds. The unmatched pending backlog is also capped by
 `max_pending`, which defaults to 1024; associations above the cap are closed.
 Set a higher limit only when the listener can tolerate the corresponding
 file-descriptor and memory use. `pending_timeout => infinity` disables
-time-based eviction but does not disable the cap. `max_pending => infinity`
-restores an unbounded pending backlog and should be used only with an external
-admission or rate limit.
+time-based eviction of the unmatched backlog but does not disable the cap.
+`max_pending => infinity` restores an unbounded pending backlog and should be
+used only with an external admission or rate limit.
 
 For example:
 

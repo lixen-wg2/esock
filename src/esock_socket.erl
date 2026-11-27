@@ -31,6 +31,10 @@
     terminate/2
 ]).
 
+-ifdef(TEST).
+-export([test_unmatched/1]).
+-endif.
+
 -define(DEFAULT_PENDING_TIMEOUT, 10000).
 -define(DEFAULT_MAX_PENDING, 1024).
 -define(STOP_LINGER, 1000).
@@ -84,6 +88,7 @@
     routes = [] :: [#route{}],
     pending = #{} :: #{reference() => #pending{}},
     pending_order :: queue:queue(reference()),
+    unmatched_count = 0 :: non_neg_integer(),
     connects = [] :: [#connect{}],
     stop_timer = undefined :: {reference(), reference()} | undefined
 }).
@@ -820,7 +825,10 @@ assign_pending(Route, State0) ->
             dispatch(
                 Route,
                 maps:get(PendingRef, Pending),
-                State0#state{pending_order = queue:from_list(PendingOrder)}
+                State0#state{
+                    pending_order = queue:from_list(PendingOrder),
+                    unmatched_count = State0#state.unmatched_count - 1
+                }
             );
         false ->
             State0#state{routes = State0#state.routes ++ [Route]}
@@ -1212,14 +1220,19 @@ queue_incoming(AssocSocket, Change, Info, State0) ->
                     PendingMap = (State0#state.pending)#{PendingRef => Pending},
                     State0#state{
                         pending = PendingMap,
-                        pending_order = queue:in(PendingRef, State0#state.pending_order)
+                        pending_order = queue:in(PendingRef, State0#state.pending_order),
+                        unmatched_count = State0#state.unmatched_count + 1
                     }
             end
     end.
 
-pending_limit_reached(#state{config = Config, pending = Pending}) ->
+%% The cap applies to the unmatched backlog, which is what `pending_order`
+%% holds and `unmatched_count` counts. Associations already handed to an
+%% acceptor are bounded by the handoff timeout instead, and must not
+%% shrink the backlog available to peers nobody has registered for yet.
+pending_limit_reached(#state{config = Config, unmatched_count = Unmatched}) ->
     MaxPending = maps:get(max_pending, Config),
-    MaxPending =/= infinity andalso map_size(Pending) >= MaxPending.
+    MaxPending =/= infinity andalso Unmatched >= MaxPending.
 
 association_failed(RemoteAddr, RemotePort, Change, State0) ->
     AssocId = Change#sctp_assoc_change.assoc_id,
@@ -1372,16 +1385,19 @@ drop_pending(PendingRef, State0) ->
         {Pending, PendingMap} ->
             maybe_demonitor(Pending#pending.monitor),
             close_socket(Pending#pending.socket),
-            remove_pending_order(PendingRef, State0#state{pending = PendingMap});
+            remove_pending_order(Pending, State0#state{pending = PendingMap});
         error ->
             State0
     end.
 
-remove_pending_order(PendingRef, State) ->
-    PendingOrder = queue:from_list(
-        lists:delete(PendingRef, queue:to_list(State#state.pending_order))
-    ),
-    State#state{pending_order = PendingOrder}.
+%% Only an association that no registration has claimed is in the backlog.
+remove_pending_order(#pending{ref = PendingRef, peer_ref = undefined}, State) ->
+    State#state{
+        pending_order = queue:delete(PendingRef, State#state.pending_order),
+        unmatched_count = State#state.unmatched_count - 1
+    };
+remove_pending_order(#pending{}, State) ->
+    State.
 
 remove_monitor(Monitor, State0) ->
     LeaseRefs = [
@@ -1609,6 +1625,16 @@ close_socket({socket, Socket}) ->
     esock_socket_api:close(Socket).
 
 -ifdef(TEST).
+%% The number of associations in a running socket's unmatched backlog.
+%% Admission to the backlog is silent, so this is how a test knows that an
+%% association has reached it. The count the cap is checked against must
+%% agree with the backlog it counts.
+-spec test_unmatched(pid()) -> non_neg_integer().
+test_unmatched(Pid) ->
+    #state{pending_order = PendingOrder, unmatched_count = Unmatched} = sys:get_state(Pid),
+    ?assertEqual(queue:len(PendingOrder), Unmatched),
+    Unmatched.
+
 counter_wrap_is_not_an_async_connect_message_test() ->
     with_test_socket(fun(Socket) ->
         Message = {'$socket', Socket, counter_wrap, recv_oct},
@@ -1649,13 +1675,15 @@ pending_assignment_is_fifo(Socket) ->
     },
     State = assign_pending(Route, (test_state(Socket))#state{
         pending = Pending,
-        pending_order = queue:from_list([FirstRef, SecondRef])
+        pending_order = queue:from_list([FirstRef, SecondRef]),
+        unmatched_count = 2
     }),
     ?assertMatch(
         #pending{peer_ref = RouteRef},
         maps:get(FirstRef, State#state.pending)
     ),
     ?assertEqual([SecondRef], queue:to_list(State#state.pending_order)),
+    ?assertEqual(1, State#state.unmatched_count),
     receive
         {esock, RouteRef, {association, _SocketRef, FirstRef, Info1}} -> ok
     after 1000 ->

@@ -75,6 +75,9 @@ pending_association_timeout_test_() ->
 pending_association_limit_test_() ->
     test_case(fun pending_association_limit/0).
 
+awaiting_accept_does_not_consume_the_backlog_test_() ->
+    test_case(fun awaiting_accept_does_not_consume_the_backlog/0).
+
 infinite_pending_timeout_test_() ->
     test_case(fun infinite_pending_timeout/0).
 
@@ -565,7 +568,7 @@ late_peer_registration() ->
     {ok, Socket} = esock:open(#{local_addrs => [?LOOPBACK], local_port => ListenPort}),
     {ok, Client} = client_socket(ClientPort),
     _AssocId = connect_client(Client, ListenPort),
-    timer:sleep(25),
+    ok = wait_for_backlog(Socket, 1),
     {ok, Peer} = esock:register_peer(Socket, #{
         remote_addrs => [?LOOPBACK],
         remote_port => ClientPort
@@ -690,6 +693,9 @@ pending_association_timeout() ->
     ok = gen_sctp:close(Client),
     ok = esock:release(Socket).
 
+%% The cap applies to associations no registration has claimed. Both
+%% clients arrive before anyone registers for them, so the second one is
+%% above the cap and is closed.
 pending_association_limit() ->
     ListenPort = free_port(),
     ClientPort1 = free_port(),
@@ -703,13 +709,17 @@ pending_association_limit() ->
     {ok, Client1} = client_socket(ClientPort1),
     {ok, Client2} = client_socket(ClientPort2),
     _AssocId1 = connect_client(Client1, ListenPort),
+    ok = wait_for_backlog(Socket, 1),
+    _AssocId2 = connect_client(Client2, ListenPort),
+    ?assertMatch(
+        {ok, {_, _, [], #sctp_shutdown_event{}}},
+        sctp_recv(Client2, ?TIMEOUT)
+    ),
     {ok, Peer1} = esock:register_peer(Socket, #{
         remote_addrs => [?LOOPBACK],
         remote_port => ClientPort1
     }),
     {Pending1, _Info1} = receive_pending(Peer1),
-    _AssocId2 = connect_client(Client2, ListenPort),
-    timer:sleep(25),
     {ok, Peer2} = esock:register_peer(Socket, #{
         remote_addrs => [?LOOPBACK],
         remote_port => ClientPort2
@@ -726,6 +736,42 @@ pending_association_limit() ->
     ok = gen_sctp:close(Client2),
     ok = esock:release(Socket).
 
+%% An association already handed to an acceptor is bounded by the handoff
+%% timeout, not by the backlog, so it must not refuse admission to a peer
+%% nobody has registered for.
+awaiting_accept_does_not_consume_the_backlog() ->
+    ListenPort = free_port(),
+    ClientPort1 = free_port(),
+    ClientPort2 = free_port(),
+    {ok, Socket} = esock:open(#{
+        local_addrs => [?LOOPBACK],
+        local_port => ListenPort,
+        pending_timeout => infinity,
+        max_pending => 1
+    }),
+    {ok, Client1} = client_socket(ClientPort1),
+    {ok, Client2} = client_socket(ClientPort2),
+    {ok, Peer1} = esock:register_peer(Socket, #{
+        remote_addrs => [?LOOPBACK],
+        remote_port => ClientPort1
+    }),
+    _AssocId1 = connect_client(Client1, ListenPort),
+    {Pending1, _Info1} = receive_pending(Peer1),
+    _AssocId2 = connect_client(Client2, ListenPort),
+    ok = wait_for_backlog(Socket, 1),
+    {ok, Peer2} = esock:register_peer(Socket, #{
+        remote_addrs => [?LOOPBACK],
+        remote_port => ClientPort2
+    }),
+    {Pending2, _Info2} = receive_pending(Peer2),
+    {ok, Assoc1} = esock:accept(Socket, Pending1, self()),
+    {ok, Assoc2} = esock:accept(Socket, Pending2, self()),
+    ok = esock:close(Assoc1),
+    ok = esock:close(Assoc2),
+    ok = gen_sctp:close(Client1),
+    ok = gen_sctp:close(Client2),
+    ok = esock:release(Socket).
+
 infinite_pending_timeout() ->
     ListenPort = free_port(),
     ClientPort = free_port(),
@@ -736,7 +782,7 @@ infinite_pending_timeout() ->
     }),
     {ok, Client} = client_socket(ClientPort),
     _AssocId = connect_client(Client, ListenPort),
-    timer:sleep(25),
+    ok = wait_for_backlog(Socket, 1),
     {ok, Peer} = esock:register_peer(Socket, #{
         remote_addrs => [?LOOPBACK],
         remote_port => ClientPort
@@ -1354,6 +1400,11 @@ decode_or_receive(Assoc, Decoder, Backend, Socket, Message) ->
         ignore -> receive_decoded(Assoc, Decoder, Backend, Socket);
         Decoded -> Decoded
     end.
+
+%% Admission to the backlog is silent, so wait until the listener reports
+%% it rather than for a fixed time that a registration could win.
+wait_for_backlog(Socket, Count) ->
+    wait_until(fun() -> esock_socket:test_unmatched(esock:socket_id(Socket)) =:= Count end).
 
 close_all(Assocs, Sockets, SharedSocket) ->
     lists:foreach(fun esock:close/1, Assocs),
