@@ -11,6 +11,7 @@
 -export([
     start_link/1,
     normalize_config/1,
+    valid_socket_options/1,
     acquire/3,
     release/2,
     stop/1,
@@ -37,7 +38,6 @@
     normalize_address/1,
     normalize_addresses/1,
     same_family/1,
-    valid_socket_options/1,
     normalize_peer/3,
     normalize_connect/4,
     compatible/2,

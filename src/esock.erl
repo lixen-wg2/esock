@@ -207,23 +207,24 @@ Transfer a pending association and set passive options before handoff.
 
 The new owner must call `activate/2` after handoff to enable active delivery.
 An `active` option is rejected because it cannot be applied before the owner
-controls the socket.
+controls the socket. The other options esock reserves are rejected as well,
+and a rejected call leaves the association pending.
 """.
 -spec accept(socket_ref(), reference(), pid(), [socket_option()]) ->
     {ok, association()} | {error, term()}.
 accept(#esock_socket_ref{pid = Pid, lease = Lease}, PendingRef, Owner, Options) when
     is_pid(Owner), ?IS_PROPER_LIST(Options)
 ->
-    case proplists:is_defined(active, Options) of
+    case esock_socket:valid_socket_options(Options) of
         true ->
+            esock_socket:accept(Pid, Lease, PendingRef, Owner, Options);
+        false ->
             {error,
                 {invalid_accept_options, #{
                     pending_ref => PendingRef,
                     owner => Owner,
                     options => Options
-                }}};
-        false ->
-            esock_socket:accept(Pid, Lease, PendingRef, Owner, Options)
+                }}}
     end;
 accept(#esock_socket_ref{}, PendingRef, Owner, Options) ->
     {error,
@@ -236,18 +237,28 @@ accept(#esock_socket_ref{}, PendingRef, Owner, Options) ->
 -doc "Configure active delivery on an association owned by the caller.".
 -spec activate(association(), active_mode()) -> ok | {error, term()}.
 activate(Assoc, Active) ->
-    setopts(Assoc, [{active, Active}]).
+    set_association_options(Assoc, [{active, Active}]).
 
--doc "Set options on a peeled association socket.".
+-doc """
+Set options on a peeled association socket.
+
+The options esock reserves are rejected, except `active`.
+""".
 -spec setopts(association(), [socket_option()]) -> ok | {error, term()}.
-setopts(#esock_assoc_ref{backend = gen_sctp, socket = Socket}, Options) when is_list(Options) ->
-    inet:setopts(Socket, Options);
-setopts(#esock_assoc_ref{backend = socket, socket = Socket, assoc_id = AssocId}, Options) when
-    is_list(Options)
-->
-    esock_socket_api:association_setopts(Socket, AssocId, Options);
+setopts(#esock_assoc_ref{} = Assoc, Options) when ?IS_PROPER_LIST(Options) ->
+    case esock_socket:valid_socket_options(proplists:delete(active, Options)) of
+        true -> set_association_options(Assoc, Options);
+        false -> {error, {invalid_socket_options, Options}}
+    end;
 setopts(#esock_assoc_ref{}, Options) ->
     {error, {invalid_socket_options, Options}}.
+
+set_association_options(#esock_assoc_ref{backend = gen_sctp, socket = Socket}, Options) ->
+    inet:setopts(Socket, Options);
+set_association_options(
+    #esock_assoc_ref{backend = socket, socket = Socket, assoc_id = AssocId}, Options
+) ->
+    esock_socket_api:association_setopts(Socket, AssocId, Options).
 
 -doc "Send on stream zero using the association's default send parameters.".
 -spec send(association(), binary()) -> ok | {error, term()}.

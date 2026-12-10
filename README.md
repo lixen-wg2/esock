@@ -76,7 +76,9 @@ on the same socket. Port `0` always creates a distinct socket.
 esock manages active delivery, the payload mode, the local binding, the socket
 type, and the SCTP event subscriptions itself, so `socket_options` cannot
 contain `active`, `binary`, `list`, `mode`, `ip`, `ifaddr`, `port`, `type`, or
-`sctp_events`. The same rule applies to `connect_options`.
+`sctp_events`. The same rule applies to `connect_options` and to the options
+passed to `esock:accept/4`. `esock:setopts/2` accepts `active` and rejects the
+rest.
 
 By default the socket listens immediately. An endpoint that must reject SCTP
 connections while disabled can start paused and control its lease explicitly:

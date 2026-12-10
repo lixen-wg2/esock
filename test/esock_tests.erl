@@ -171,6 +171,12 @@ reserved_connect_options_test_() ->
 socket_reserved_connect_options_test_() ->
     socket_test_case(fun() -> reserved_connect_options(socket) end).
 
+reserved_association_options_test_() ->
+    test_case(fun() -> reserved_association_options(gen_sctp) end).
+
+socket_reserved_association_options_test_() ->
+    socket_test_case(fun() -> reserved_association_options(socket) end).
+
 unleased_socket_releases_its_port_test_() ->
     {timeout, 10, test_case(fun unleased_socket_releases_its_port/0)}.
 
@@ -1616,6 +1622,55 @@ reserved_connect_options(Backend) ->
     ?assertMatch({ok, {data, _, <<"listener-still-active">>}}, receive_data(Incoming)),
     close_all([Outgoing, Incoming], [Client, Server], Socket),
     ok = esock:release(OtherLease).
+
+%% esock decodes an association's messages by the payload mode and event
+%% subscriptions it set up. Its owner chooses when data arrives, but cannot
+%% change those, either at handoff or afterwards.
+reserved_association_options(Backend) ->
+    ListenPort = free_port(),
+    ClientPort = free_port(),
+    {ok, Socket} = esock:open(#{
+        backend => Backend,
+        local_addrs => [?LOOPBACK],
+        local_port => ListenPort
+    }),
+    {ok, Peer} = esock:register_peer(Socket, #{
+        remote_addrs => [?LOOPBACK],
+        remote_port => ClientPort
+    }),
+    {ok, Client} = client_socket(ClientPort),
+    AssocId = connect_client(Client, ListenPort),
+    {Pending, _Info} = receive_pending(Peer),
+    Reserved = [
+        binary,
+        list,
+        {mode, list},
+        {port, 0},
+        {sctp_events, #sctp_event_subscribe{data_io_event = false}}
+    ],
+    lists:foreach(
+        fun(Option) ->
+            ?assertMatch(
+                {error, {invalid_accept_options, _}},
+                esock:accept(Socket, Pending, self(), [Option])
+            )
+        end,
+        [{active, once} | Reserved]
+    ),
+    {ok, Assoc} = esock:accept(Socket, Pending, self()),
+    lists:foreach(
+        fun(Option) ->
+            ?assertEqual(
+                {error, {invalid_socket_options, [{active, once}, Option]}},
+                esock:setopts(Assoc, [{active, once}, Option])
+            )
+        end,
+        Reserved
+    ),
+    ok = esock:setopts(Assoc, [{active, once}]),
+    ok = client_send(Client, AssocId, 81, <<"decoded-as-data">>),
+    ?assertMatch({ok, {data, #{ppid := 81}, <<"decoded-as-data">>}}, receive_data(Assoc)),
+    close_all([Assoc], [Client], Socket).
 
 client_socket(Port) ->
     gen_sctp:open([binary, {active, false}, {ip, ?LOOPBACK}, {port, Port}]).
