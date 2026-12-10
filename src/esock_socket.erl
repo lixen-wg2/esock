@@ -533,12 +533,12 @@ normalize_local_config(
     StartListening,
     RejectUnmatched
 ) when
-    is_list(LocalAddrs0),
+    ?IS_PROPER_LIST(LocalAddrs0),
     LocalAddrs0 =/= [],
     is_integer(LocalPort),
     0 =< LocalPort,
     LocalPort =< 65535,
-    is_list(SocketOptions),
+    ?IS_PROPER_LIST(SocketOptions),
     (Backend =:= gen_sctp orelse Backend =:= socket),
     is_boolean(StartListening),
     is_boolean(RejectUnmatched),
@@ -797,7 +797,7 @@ normalize_peer(any, RemotePort, Acceptor) when
     {ok, any};
 normalize_peer(RemoteAddrs0, RemotePort, Acceptor) when
     is_pid(Acceptor),
-    is_list(RemoteAddrs0),
+    ?IS_PROPER_LIST(RemoteAddrs0),
     RemoteAddrs0 =/= [],
     ((is_integer(RemotePort) andalso 0 < RemotePort andalso RemotePort =< 65535) orelse
         RemotePort =:= any)
@@ -950,13 +950,13 @@ start_connect(_Lease, Options, _Caller, State) ->
     {reply, {error, {invalid_connect_options, Options}}, State}.
 
 normalize_connect(RemoteAddrs0, RemotePort, Owner, ConnectOptions) when
-    is_list(RemoteAddrs0),
+    ?IS_PROPER_LIST(RemoteAddrs0),
     RemoteAddrs0 =/= [],
     is_pid(Owner),
     is_integer(RemotePort),
     0 < RemotePort,
     RemotePort =< 65535,
-    is_list(ConnectOptions)
+    ?IS_PROPER_LIST(ConnectOptions)
 ->
     normalize_addresses(RemoteAddrs0);
 normalize_connect(RemoteAddrs, RemotePort, Owner, ConnectOptions) ->
@@ -985,7 +985,11 @@ conflicting_connect(RemoteAddrs, RemotePort, Connects) ->
 connect_next(#connect{remaining = []} = Connect, _State) ->
     {error, {connect, lists:reverse(Connect#connect.errors)}};
 connect_next(#connect{remaining = [Address | Rest]} = Connect0, State) ->
-    case connect_init(State, Address, Connect0#connect.remote_port, Connect0#connect.options) of
+    case
+        contain(fun() ->
+            connect_init(State, Address, Connect0#connect.remote_port, Connect0#connect.options)
+        end)
+    of
         {ok, AssocId} ->
             {ok, Connect0#connect{
                 assoc_id = AssocId,
@@ -1083,9 +1087,9 @@ accept_pending(Lease, Caller, PendingRef, Owner, Options, State0) ->
             maybe_demonitor(Pending#pending.monitor),
             Socket = Pending#pending.socket,
             case
-                prepare_handoff(
-                    Socket, Pending#pending.assoc_id, Owner, Options
-                )
+                contain(fun() ->
+                    prepare_handoff(Socket, Pending#pending.assoc_id, Owner, Options)
+                end)
             of
                 ok ->
                     Assoc = make_assoc(
@@ -1100,6 +1104,16 @@ accept_pending(Lease, Caller, PendingRef, Owner, Options, State0) ->
             end;
         error ->
             {reply, {error, not_found}, State0}
+    end.
+
+%% Caller supplied options reach OTP calls that raise on some malformed
+%% values instead of returning an error. The socket process is shared, so
+%% such an exception is returned to the caller as an error.
+contain(Fun) ->
+    try
+        Fun()
+    catch
+        error:Reason -> {error, Reason}
     end.
 
 -spec prepare_handoff

@@ -210,7 +210,14 @@ prop_normalize_peer_accepts_exactly_the_documented_domain() ->
     ?FORALL(
         {Addrs, Port, Acceptor},
         {
-            oneof([any, esock_gen:address_set(), [], not_a_list, [{300, 0, 0, 1}]]),
+            oneof([
+                any,
+                esock_gen:address_set(),
+                [],
+                not_a_list,
+                [{300, 0, 0, 1}],
+                improper_address_list()
+            ]),
             oneof([any, integer(1, 65535), 0, -1, 65536, not_a_port]),
             oneof([self(), not_a_pid])
         },
@@ -228,13 +235,11 @@ prop_normalize_connect_requires_a_fixed_endpoint() ->
     ?FORALL(
         {Addrs, Port},
         {
-            oneof([any, esock_gen:address_set(), [], undefined]),
+            oneof([any, esock_gen:address_set(), [], undefined, improper_address_list()]),
             oneof([any, integer(1, 65535), 0, undefined])
         },
         begin
-            Expected =
-                is_list(Addrs) andalso Addrs =/= [] andalso
-                    is_integer(Port) andalso Port > 0,
+            Expected = valid_remote_addrs(Addrs) andalso is_integer(Port) andalso Port > 0,
             case esock_socket:normalize_connect(Addrs, Port, self(), []) of
                 {ok, _Normalized} -> Expected;
                 {error, _Reason} -> not Expected
@@ -435,19 +440,25 @@ valid_peer_port(any) -> true;
 valid_peer_port(Port) -> is_integer(Port) andalso Port > 0 andalso Port =< 65535.
 
 valid_peer_addrs(any) -> true;
-valid_peer_addrs(Addrs) -> is_list(Addrs) andalso Addrs =/= [] andalso in_range(Addrs).
+valid_peer_addrs(Addrs) -> valid_remote_addrs(Addrs).
 
-in_range(Addrs) ->
-    lists:all(
-        fun(Address) ->
-            is_tuple(Address) andalso
-                lists:all(
-                    fun(Part) -> is_integer(Part) andalso Part >= 0 andalso Part =< 255 end,
-                    tuple_to_list(Address)
-                )
-        end,
-        Addrs
-    ).
+%% A non-empty proper list of addresses a peer can have.
+valid_remote_addrs(Addrs) ->
+    Addrs =/= [] andalso proper_list(Addrs) andalso lists:all(fun remote_address/1, Addrs).
+
+remote_address(Address) ->
+    is_tuple(Address) andalso
+        lists:all(
+            fun(Part) -> is_integer(Part) andalso Part >= 0 andalso Part =< 255 end,
+            tuple_to_list(Address)
+        ).
+
+proper_list([]) -> true;
+proper_list([_ | Tail]) -> proper_list(Tail);
+proper_list(_Tail) -> false.
+
+improper_address_list() ->
+    exactly([{127, 0, 0, 1} | improper]).
 
 config() ->
     ?LET(
@@ -474,7 +485,19 @@ near_miss_options() ->
                 start_listening,
                 reject_unmatched
             ]),
-            oneof([undefined, -1, 0, "text", <<"bin">>, #{}, [], {a, b}, 1.5])
+            oneof([
+                undefined,
+                -1,
+                0,
+                "text",
+                <<"bin">>,
+                #{},
+                [],
+                {a, b},
+                1.5,
+                improper_address_list(),
+                exactly([{sctp_nodelay, true} | improper])
+            ])
         },
         #{Key => Value}
     ).

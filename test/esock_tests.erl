@@ -36,6 +36,15 @@ registry_restart_stops_registered_sockets_test_() ->
 open_without_registry_returns_error_test_() ->
     test_case(fun open_without_registry_returns_error/0).
 
+malformed_options_leave_shared_processes_running_test_() ->
+    test_case(fun malformed_options_leave_shared_processes_running/0).
+
+raising_options_leave_the_listener_running_test_() ->
+    test_case(fun() -> raising_options_leave_the_listener_running(gen_sctp) end).
+
+socket_raising_options_leave_the_listener_running_test_() ->
+    socket_test_case(fun() -> raising_options_leave_the_listener_running(socket) end).
+
 fixed_peer_routing_test_() ->
     test_case(fun fixed_peer_routing/0).
 
@@ -371,6 +380,99 @@ acquire_queued(SocketPid) ->
         end,
         Messages
     ).
+
+%% A caller's malformed options are its own error. The registry and the
+%% listener are shared, so they answer it and keep serving everyone else.
+malformed_options_leave_shared_processes_running() ->
+    Port = free_port(),
+    Options = #{local_addrs => [?LOOPBACK], local_port => Port},
+    {ok, Socket} = esock:open(Options),
+    Registry = whereis(esock_registry),
+    SocketPid = esock:socket_id(Socket),
+    Malformed = [{sctp_nodelay, true} | malformed],
+    Remote = #{remote_addrs => [?LOOPBACK], remote_port => 2905},
+    ?assertMatch(
+        {error, {invalid_socket_options, _}},
+        invalid_esock_call(open, [Options#{socket_options => Malformed}])
+    ),
+    ?assertMatch(
+        {error, {invalid_socket_options, _}},
+        invalid_esock_call(open, [Options#{local_addrs => [?LOOPBACK | malformed]}])
+    ),
+    ?assertMatch(
+        {error, {invalid_peer_options, _}},
+        invalid_esock_call(register_peer, [
+            Socket, Remote#{remote_addrs => [?LOOPBACK | malformed]}
+        ])
+    ),
+    ?assertMatch(
+        {error, {invalid_connect_options, _}},
+        invalid_esock_call(connect, [Socket, Remote#{remote_addrs => [?LOOPBACK | malformed]}])
+    ),
+    ?assertMatch(
+        {error, {invalid_connect_options, _}},
+        invalid_esock_call(connect, [Socket, Remote#{connect_options => Malformed}])
+    ),
+    ?assertMatch(
+        {error, {invalid_accept_options, _}},
+        invalid_esock_call(accept, [Socket, make_ref(), self(), Malformed])
+    ),
+    ?assertEqual(Registry, whereis(esock_registry)),
+    ?assert(is_process_alive(SocketPid)),
+    ?assertEqual({ok, {[?LOOPBACK], Port}}, esock:socknames(Socket)),
+    ok = esock:release(Socket).
+
+%% Some malformed option values make OTP raise rather than return an
+%% error. The shared listener applies the options for an outgoing
+%% association and for a handoff, and must survive them.
+raising_options_leave_the_listener_running(Backend) ->
+    ListenPort = free_port(),
+    ClientPort = free_port(),
+    NextClientPort = free_port(),
+    {ok, Socket} = esock:open(#{
+        backend => Backend,
+        local_addrs => [?LOOPBACK],
+        local_port => ListenPort
+    }),
+    SocketPid = esock:socket_id(Socket),
+    Raising = [raising_option(Backend)],
+    {ok, Server} = server_socket(0),
+    {ok, ServerPort} = inet:port(Server),
+    ?assertMatch(
+        {error, _},
+        esock:connect(Socket, #{
+            remote_addrs => [?LOOPBACK],
+            remote_port => ServerPort,
+            connect_options => Raising
+        })
+    ),
+    {ok, Peer} = esock:register_peer(Socket, #{
+        remote_addrs => [?LOOPBACK],
+        remote_port => ClientPort
+    }),
+    {ok, Client} = client_socket(ClientPort),
+    _AssocId = connect_client(Client, ListenPort),
+    {Pending, _Info} = receive_pending(Peer),
+    ?assertMatch({error, {handoff, _}}, esock:accept(Socket, Pending, self(), Raising)),
+    ?assert(is_process_alive(SocketPid)),
+    {ok, NextPeer} = esock:register_peer(Socket, #{
+        remote_addrs => [?LOOPBACK],
+        remote_port => NextClientPort
+    }),
+    {ok, NextClient} = client_socket(NextClientPort),
+    NextAssocId = connect_client(NextClient, ListenPort),
+    {NextPending, _NextInfo} = receive_pending(NextPeer),
+    {ok, Assoc} = esock:accept(Socket, NextPending, self()),
+    ok = esock:activate(Assoc, once),
+    ok = client_send(NextClient, NextAssocId, 82, <<"after-raising-options">>),
+    ?assertMatch({ok, {data, _, <<"after-raising-options">>}}, receive_data(Assoc)),
+    close_all([Assoc], [Client, NextClient, Server], Socket).
+
+%% An option value that OTP 29 raises on instead of rejecting.
+raising_option(gen_sctp) ->
+    {sctp_default_send_param, #sctp_sndrcvinfo{flags = malformed}};
+raising_option(socket) ->
+    {sctp_default_send_param, #sctp_sndrcvinfo{ppid = malformed}}.
 
 registry_rejects_unexpected_call() ->
     Registry = whereis(esock_registry),

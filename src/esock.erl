@@ -212,7 +212,7 @@ controls the socket.
 -spec accept(socket_ref(), reference(), pid(), [socket_option()]) ->
     {ok, association()} | {error, term()}.
 accept(#esock_socket_ref{pid = Pid, lease = Lease}, PendingRef, Owner, Options) when
-    is_pid(Owner), is_list(Options)
+    is_pid(Owner), ?IS_PROPER_LIST(Options)
 ->
     case proplists:is_defined(active, Options) of
         true ->
