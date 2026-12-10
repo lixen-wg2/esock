@@ -513,14 +513,13 @@ terminate(_Reason, State) ->
     end,
     ok.
 
+%% A socket that stops during a call has stopped serving its leases,
+%% whatever the reason it stopped for.
 call(Pid, Request) ->
     try gen_server:call(Pid, Request, infinity) of
         Reply -> Reply
     catch
-        exit:{noproc, _} -> {error, socket_stopping};
-        exit:{normal, _} -> {error, socket_stopping};
-        exit:{shutdown, _} -> {error, socket_stopping};
-        exit:{{shutdown, _}, _} -> {error, socket_stopping}
+        exit:{_Reason, {gen_server, call, _}} -> {error, socket_stopping}
     end.
 
 normalize_local_config(

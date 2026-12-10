@@ -36,6 +36,12 @@ registry_restart_stops_registered_sockets_test_() ->
 open_without_registry_returns_error_test_() ->
     test_case(fun open_without_registry_returns_error/0).
 
+registry_survives_a_socket_crash_during_acquire_test_() ->
+    test_case(fun registry_survives_a_socket_crash_during_acquire/0).
+
+socket_crash_during_a_call_returns_an_error_test_() ->
+    test_case(fun socket_crash_during_a_call_returns_an_error/0).
+
 malformed_options_leave_shared_processes_running_test_() ->
     test_case(fun malformed_options_leave_shared_processes_running/0).
 
@@ -372,14 +378,73 @@ reopen_while_listener_is_stopping() ->
 
 %% Whether a call to acquire a lease is waiting in the socket's mailbox.
 acquire_queued(SocketPid) ->
+    call_queued(SocketPid, acquire).
+
+%% Whether a call of this kind is waiting in the socket's mailbox.
+call_queued(SocketPid, Kind) ->
     {messages, Messages} = process_info(SocketPid, messages),
     lists:any(
         fun
-            ({'$gen_call', _From, {acquire, _Owner, _Config}}) -> true;
+            ({'$gen_call', _From, Request}) when element(1, Request) =:= Kind -> true;
             (_Message) -> false
         end,
         Messages
     ).
+
+%% A listener can stop for a reason of its own while the registry waits on
+%% it for a lease. The registry must answer with a replacement rather than
+%% crash, which would take every other listener down with it.
+registry_survives_a_socket_crash_during_acquire() ->
+    Port = free_port(),
+    Options = #{local_addrs => [?LOOPBACK], local_port => Port},
+    {ok, Unrelated} = esock:open(#{local_addrs => [?LOOPBACK], local_port => 0}),
+    {ok, Socket} = esock:open(Options),
+    SocketPid = esock:socket_id(Socket),
+    Registry = whereis(esock_registry),
+    ok = sys:suspend(SocketPid),
+    Parent = self(),
+    Opener = spawn(fun() ->
+        Parent ! {reopened, self(), outcome(fun() -> esock:open(Options) end)},
+        receive
+            stop -> ok
+        end
+    end),
+    ok = wait_until(fun() -> acquire_queued(SocketPid) end),
+    ok = sys:terminate(SocketPid, crashed),
+    Reopened =
+        receive
+            {reopened, Opener, Result} -> Result
+        after ?TIMEOUT ->
+            error(reopen_timeout)
+        end,
+    ?assertMatch({ok, _}, Reopened),
+    {ok, Replacement} = Reopened,
+    ?assertNotEqual(SocketPid, esock:socket_id(Replacement)),
+    ?assertEqual(Registry, whereis(esock_registry)),
+    ?assert(is_process_alive(esock:socket_id(Unrelated))),
+    ok = esock:release(Replacement),
+    Opener ! stop,
+    ok = esock:release(Unrelated).
+
+%% A lease holder waiting on a listener that stops is told the socket is
+%% stopping, whatever the reason, instead of being crashed by the call.
+socket_crash_during_a_call_returns_an_error() ->
+    {ok, Socket} = esock:open(#{local_addrs => [?LOOPBACK], local_port => free_port()}),
+    SocketPid = esock:socket_id(Socket),
+    ok = sys:suspend(SocketPid),
+    Parent = self(),
+    Caller = spawn(fun() ->
+        Register = fun() -> esock:register_peer(Socket, #{remote_port => 2905}) end,
+        Parent ! {registered, self(), outcome(Register)}
+    end),
+    ok = wait_until(fun() -> call_queued(SocketPid, register_peer) end),
+    ok = sys:terminate(SocketPid, crashed),
+    receive
+        {registered, Caller, Result} ->
+            ?assertEqual({error, socket_stopping}, Result)
+    after ?TIMEOUT ->
+        error(register_timeout)
+    end.
 
 %% A caller's malformed options are its own error. The registry and the
 %% listener are shared, so they answer it and keep serving everyone else.
@@ -1682,6 +1747,14 @@ free_port() ->
     {ok, Port} = inet:port(Socket),
     ok = gen_sctp:close(Socket),
     Port.
+
+%% A call's result, or the exception it raised, as a value to assert on.
+outcome(Fun) ->
+    try
+        Fun()
+    catch
+        Class:Reason -> {raised, Class, Reason}
+    end.
 
 wait_until(Predicate) ->
     wait_until(Predicate, 300).
