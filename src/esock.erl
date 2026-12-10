@@ -37,6 +37,7 @@ the association owner; payload does not pass through the shared socket process.
 
 -export_type([
     address/0,
+    remote_address/0,
     port_number/0,
     socket_ref/0,
     association/0,
@@ -54,6 +55,8 @@ the association owner; payload does not pass through the shared socket process.
 ]).
 
 -type address() :: inet:ip_address() | loopback | any.
+%% A peer's own address, so never the unspecified address.
+-type remote_address() :: inet:ip_address() | loopback.
 -type port_number() :: inet:port_number().
 -opaque socket_ref() :: #esock_socket_ref{}.
 -opaque association() :: esock_assoc().
@@ -74,13 +77,13 @@ the association owner; payload does not pass through the shared socket process.
 }.
 
 -type peer_options() :: #{
-    remote_addrs => [address()] | any,
+    remote_addrs => [remote_address()] | any,
     remote_port => port_number() | any,
     acceptor => pid()
 }.
 
 -type connect_options() :: #{
-    remote_addrs := [address()],
+    remote_addrs := [remote_address()],
     remote_port := port_number(),
     owner => pid(),
     connect_options => [socket_option()]

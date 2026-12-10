@@ -217,6 +217,8 @@ prop_normalize_peer_accepts_exactly_the_documented_domain() ->
                 [],
                 not_a_list,
                 [{300, 0, 0, 1}],
+                [loopback],
+                unspecified_address_set(),
                 improper_address_list()
             ]),
             oneof([any, integer(1, 65535), 0, -1, 65536, not_a_port]),
@@ -236,7 +238,15 @@ prop_normalize_connect_requires_a_fixed_endpoint() ->
     ?FORALL(
         {Addrs, Port},
         {
-            oneof([any, esock_gen:address_set(), [], undefined, improper_address_list()]),
+            oneof([
+                any,
+                esock_gen:address_set(),
+                [],
+                undefined,
+                [loopback],
+                unspecified_address_set(),
+                improper_address_list()
+            ]),
             oneof([any, integer(1, 65535), 0, undefined])
         },
         begin
@@ -468,16 +478,28 @@ valid_peer_addrs(Addrs) -> valid_remote_addrs(Addrs).
 valid_remote_addrs(Addrs) ->
     Addrs =/= [] andalso proper_list(Addrs) andalso lists:all(fun remote_address/1, Addrs).
 
+remote_address(loopback) ->
+    true;
 remote_address(Address) ->
     is_tuple(Address) andalso
         lists:all(
             fun(Part) -> is_integer(Part) andalso Part >= 0 andalso Part =< 255 end,
             tuple_to_list(Address)
-        ).
+        ) andalso
+        lists:any(fun(Part) -> Part =/= 0 end, tuple_to_list(Address)).
 
 proper_list([]) -> true;
 proper_list([_ | Tail]) -> proper_list(Tail);
 proper_list(_Tail) -> false.
+
+%% An address set that also holds the unspecified address, in each of the
+%% forms a caller could write it.
+unspecified_address_set() ->
+    ?LET(
+        {Addrs, Unspecified},
+        {list(esock_gen:ipv4()), oneof([any, {0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}])},
+        Addrs ++ [Unspecified]
+    ).
 
 improper_address_list() ->
     exactly([{127, 0, 0, 1} | improper]).

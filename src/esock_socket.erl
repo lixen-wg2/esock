@@ -582,6 +582,19 @@ normalize_addresses(Addrs) ->
         throw:{invalid_address, _} = Error -> {error, Error}
     end.
 
+%% A remote address names the peer itself. The unspecified address names
+%% no peer: a registration holding it can never match an association.
+normalize_remote_addresses(Addrs) ->
+    case lists:search(fun unspecified_address/1, Addrs) of
+        {value, Address} -> {error, {invalid_address, Address}};
+        false -> normalize_addresses(Addrs)
+    end.
+
+unspecified_address(any) -> true;
+unspecified_address({0, 0, 0, 0}) -> true;
+unspecified_address({0, 0, 0, 0, 0, 0, 0, 0}) -> true;
+unspecified_address(_Address) -> false.
+
 normalize_address(loopback) ->
     {127, 0, 0, 1};
 normalize_address(any) ->
@@ -801,7 +814,7 @@ normalize_peer(RemoteAddrs0, RemotePort, Acceptor) when
     ((is_integer(RemotePort) andalso 0 < RemotePort andalso RemotePort =< 65535) orelse
         RemotePort =:= any)
 ->
-    normalize_addresses(RemoteAddrs0);
+    normalize_remote_addresses(RemoteAddrs0);
 normalize_peer(RemoteAddrs, RemotePort, Acceptor) ->
     {error,
         {invalid_peer_options, #{
@@ -958,7 +971,7 @@ normalize_connect(RemoteAddrs0, RemotePort, Owner, ConnectOptions) when
     ?IS_PROPER_LIST(ConnectOptions)
 ->
     case valid_socket_options(ConnectOptions) of
-        true -> normalize_addresses(RemoteAddrs0);
+        true -> normalize_remote_addresses(RemoteAddrs0);
         false -> invalid_connect_options(RemoteAddrs0, RemotePort, Owner, ConnectOptions)
     end;
 normalize_connect(RemoteAddrs, RemotePort, Owner, ConnectOptions) ->

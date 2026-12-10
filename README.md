@@ -133,6 +133,11 @@ Register a fixed peer before it connects:
 }).
 ```
 
+`remote_addrs` lists the peer's own addresses, so it cannot contain the
+unspecified address (`any`, `{0, 0, 0, 0}`, or `{0, 0, 0, 0, 0, 0, 0, 0}`). Use
+`remote_addrs => any` to accept the peer from any address. The same rule applies
+to the `remote_addrs` of `esock:connect/2`.
+
 The registration is one-shot. The acceptor receives a setup message for the
 next matching association:
 

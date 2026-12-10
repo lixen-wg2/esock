@@ -1575,6 +1575,25 @@ invalid_socket_options() ->
             [Socket, #{remote_addrs => [?LOOPBACK], remote_port => 0}]
         )
     ),
+    lists:foreach(
+        fun(Unspecified) ->
+            ?assertEqual(
+                {error, {invalid_address, Unspecified}},
+                invalid_esock_call(
+                    register_peer,
+                    [Socket, #{remote_addrs => [Unspecified], remote_port => 2905}]
+                )
+            ),
+            ?assertEqual(
+                {error, {invalid_address, Unspecified}},
+                invalid_esock_call(
+                    connect,
+                    [Socket, #{remote_addrs => [?LOOPBACK, Unspecified], remote_port => 2905}]
+                )
+            )
+        end,
+        [any, {0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}]
+    ),
     ok = esock:release(Socket).
 
 %% Options for an outgoing association are applied to the shared socket,
