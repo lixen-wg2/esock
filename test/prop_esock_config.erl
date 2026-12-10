@@ -26,6 +26,7 @@ the key must identify exactly the callers that may share a socket, and
     prop_normalize_config_never_crashes/0,
     prop_normalize_peer_accepts_exactly_the_documented_domain/0,
     prop_normalize_connect_requires_a_fixed_endpoint/0,
+    prop_reserved_connect_options_are_rejected/0,
     prop_compatible_is_an_equivalence/0,
     prop_equivalent_options_share_a_socket/0,
     prop_interacting_options_keep_their_order/0,
@@ -245,6 +246,27 @@ prop_normalize_connect_requires_a_fixed_endpoint() ->
                 {error, _Reason} -> not Expected
             end
         end
+    ).
+
+-doc """
+The options esock reserves cannot be set for an outgoing association.
+
+They are applied to the shared socket, where they would change what every
+other lease receives.
+""".
+prop_reserved_connect_options_are_rejected() ->
+    ?FORALL(
+        {Endpoint, Options, Reserved},
+        {esock_gen:connect_options(), esock_gen:sctp_options(), esock_gen:reserved_option()},
+        matches_error(
+            invalid_connect_options,
+            esock_socket:normalize_connect(
+                maps:get(remote_addrs, Endpoint),
+                maps:get(remote_port, Endpoint),
+                self(),
+                Options ++ [Reserved]
+            )
+        )
     ).
 
 -doc """
