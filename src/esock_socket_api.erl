@@ -83,6 +83,7 @@
 
 -define(RECV_STATE(Socket), {?MODULE, recv_state, Socket}).
 -define(PARTIAL_RECORD(Socket), {?MODULE, partial_record, Socket}).
+-define(MAX_MESSAGE_SIZE, 16 * 1024 * 1024).
 -define(RECV_CTRL_SIZE, 1024).
 
 -spec open(
@@ -547,7 +548,9 @@ consume_message(Socket, AssocId, Message) ->
             Result;
         partial ->
             resume_partial(Socket),
-            ignore
+            ignore;
+        {error, Reason} ->
+            receive_error(Socket, AssocId, Reason)
     end.
 
 -doc """
@@ -558,10 +561,11 @@ buffer at a time and marks only the last piece of a message with `eor`. A
 piece without `eor` is a fragment of a larger message: delivering it would
 hand a protocol decoder a truncated message, so it is held until the
 record ends. The first piece carries the address and send parameters for
-the whole message.
+the whole message. A message held in pieces is limited to 16 MiB; beyond
+that the pieces are dropped and `{message_too_large, Limit}` is returned.
 """.
 -spec reassemble(socket:socket(), socket:msg_recv()) ->
-    {ok, socket:msg_recv()} | partial.
+    {ok, socket:msg_recv()} | partial | {error, {message_too_large, pos_integer()}}.
 reassemble(Socket, #{notification := Notification} = Message) ->
     case ends_partial_delivery(normalize_notification(Notification)) of
         true -> erase(?PARTIAL_RECORD(Socket));
@@ -573,16 +577,27 @@ reassemble(Socket, #{iov := IOV} = Message) ->
         {undefined, true} ->
             {ok, Message};
         {undefined, false} ->
-            put(?PARTIAL_RECORD(Socket), {Message, [IOV]}),
-            partial;
-        {{First, Pieces}, true} ->
-            {ok, First#{iov => lists:append(lists:reverse([IOV | Pieces]))}};
-        {{First, Pieces}, false} ->
-            put(?PARTIAL_RECORD(Socket), {First, [IOV | Pieces]}),
-            partial
+            hold_piece(Socket, Message, [IOV], iolist_size(IOV));
+        {{First, Pieces, Size}, EndOfRecord} ->
+            case Size + iolist_size(IOV) of
+                Total when Total > ?MAX_MESSAGE_SIZE ->
+                    {error, {message_too_large, ?MAX_MESSAGE_SIZE}};
+                _Total when EndOfRecord ->
+                    {ok, First#{iov => lists:append(lists:reverse([IOV | Pieces]))}};
+                Total ->
+                    hold_piece(Socket, First, [IOV | Pieces], Total)
+            end
     end;
 reassemble(_Socket, Message) ->
     {ok, Message}.
+
+-spec hold_piece(socket:socket(), socket:msg_recv(), [[binary()]], non_neg_integer()) ->
+    partial | {error, {message_too_large, pos_integer()}}.
+hold_piece(_Socket, _First, _Pieces, Size) when Size > ?MAX_MESSAGE_SIZE ->
+    {error, {message_too_large, ?MAX_MESSAGE_SIZE}};
+hold_piece(Socket, First, Pieces, Size) ->
+    put(?PARTIAL_RECORD(Socket), {First, Pieces, Size}),
+    partial.
 
 %% A message whose flags are not reported is treated as complete, which
 %% keeps the behaviour of releases that do not return them.
