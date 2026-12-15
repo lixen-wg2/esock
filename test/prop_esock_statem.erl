@@ -99,7 +99,7 @@ prop_lease_and_registration_lifecycle() ->
     ).
 
 setup() ->
-    {ok, _Started} = application:ensure_all_started(esock),
+    ok = esock_gen:start_esock(),
     fun() -> ok = application:stop(esock) end.
 
 %% A fresh port per test case, so a socket left lingering by the previous
@@ -279,15 +279,15 @@ A refused SCTP connect is answered with an abort rather than a timeout, so
 this costs about the same as a successful one.
 """.
 accepts_associations() ->
-    {ok, Client} = gen_sctp:open([binary, {active, false}, {ip, ?LOOPBACK}, {port, 0}]),
-    try gen_sctp:connect(Client, ?LOOPBACK, local_port(), [], 2000) of
+    {ok, Client} = esock_gen_sctp:open([binary, {active, false}, {ip, ?LOOPBACK}, {port, 0}]),
+    try esock_gen_sctp:connect(Client, ?LOOPBACK, local_port(), [], 2000) of
         {ok, #sctp_assoc_change{state = comm_up}} -> true;
         {ok, {_Address, _Port, _Ancillary, #sctp_assoc_change{state = comm_up}}} -> true;
         _Other -> false
     catch
         _Class:_Reason -> false
     after
-        gen_sctp:close(Client)
+        esock_gen_sctp:close(Client)
     end.
 
 %%%===================================================================
@@ -384,7 +384,7 @@ local_port() ->
     fetch(port).
 
 free_port() ->
-    {ok, Socket} = gen_sctp:open([binary, {active, false}, {ip, ?LOOPBACK}, {port, 0}]),
+    {ok, Socket} = esock_gen_sctp:open([binary, {active, false}, {ip, ?LOOPBACK}, {port, 0}]),
     {ok, Port} = inet:port(Socket),
-    ok = gen_sctp:close(Socket),
+    ok = esock_gen_sctp:close(Socket),
     Port.

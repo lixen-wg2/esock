@@ -3,9 +3,10 @@
     lease :: reference()
 }).
 
+%% The gen_sctp backend covers kernel SCTP and SCTP emulated over TCP.
 -record(esock_assoc_ref, {
     backend = gen_sctp :: gen_sctp | socket,
-    socket :: gen_sctp:sctp_socket() | socket:socket(),
+    socket :: esock_gen_sctp:socket() | socket:socket(),
     assoc_id :: gen_sctp:assoc_id(),
     local_addrs = [] :: [inet:ip_address()],
     local_port :: inet:port_number(),
@@ -17,5 +18,5 @@
 
 %% Refining both fields preserves the backend/socket relationship.
 -type esock_assoc() ::
-    #esock_assoc_ref{backend :: gen_sctp, socket :: gen_sctp:sctp_socket()}
+    #esock_assoc_ref{backend :: gen_sctp, socket :: esock_gen_sctp:socket()}
     | #esock_assoc_ref{backend :: socket, socket :: socket:socket(), assoc_id :: integer()}.

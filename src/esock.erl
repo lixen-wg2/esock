@@ -63,7 +63,7 @@ the association owner; payload does not pass through the shared socket process.
 -type socket_option() :: gen_sctp:option() | {active, active_mode()}.
 
 -type socket_options() :: #{
-    backend => gen_sctp | socket,
+    backend => gen_sctp | socket | tcp,
     local_addrs => [address()],
     local_port => port_number(),
     socket_options => [socket_option()],
@@ -116,7 +116,7 @@ the association owner; payload does not pass through the shared socket process.
 }.
 
 -type association_info() ::
-    association_info(gen_sctp, gen_sctp:sctp_socket(), gen_sctp:assoc_id())
+    association_info(gen_sctp, esock_gen_sctp:socket(), gen_sctp:assoc_id())
     | association_info(socket, socket:socket(), integer()).
 
 -type message_metadata() :: #{
@@ -254,7 +254,7 @@ setopts(#esock_assoc_ref{}, Options) ->
 send(Assoc, Data) when is_binary(Data) ->
     #esock_assoc_ref{backend = Backend, socket = Socket, assoc_id = AssocId} = Assoc,
     case Backend of
-        gen_sctp -> gen_sctp:send(Socket, AssocId, 0, Data);
+        gen_sctp -> esock_gen_sctp:send(Socket, AssocId, 0, Data);
         socket -> esock_socket_api:send(Socket, AssocId, Data)
     end.
 
@@ -278,7 +278,7 @@ send(#esock_assoc_ref{backend = Backend, socket = Socket, assoc_id = AssocId}, O
                 timetolive = TimeToLive,
                 flags = Flags
             },
-            gen_sctp:send(Socket, Info, Data);
+            esock_gen_sctp:send(Socket, Info, Data);
         socket ->
             esock_socket_api:send(
                 Socket, AssocId, Stream, PPID, Context, TimeToLive, Flags, Data
@@ -310,7 +310,7 @@ send(
                 ppid = PPID,
                 flags = Flags
             },
-            gen_sctp:send(Socket, Info, Data);
+            esock_gen_sctp:send(Socket, Info, Data);
         socket ->
             esock_socket_api:send(Socket, AssocId, Stream, PPID, 0, 0, Flags, Data)
     end.
@@ -318,7 +318,7 @@ send(
 -doc "Close a peeled association.".
 -spec close(association()) -> ok | {error, term()}.
 close(#esock_assoc_ref{backend = gen_sctp, socket = Socket}) ->
-    gen_sctp:close(Socket);
+    esock_gen_sctp:close(Socket);
 close(#esock_assoc_ref{backend = socket, socket = Socket}) ->
     esock_socket_api:close(Socket).
 

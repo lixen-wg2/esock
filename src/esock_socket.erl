@@ -122,10 +122,12 @@
     stop_timer = undefined :: {reference(), reference()} | undefined
 }).
 
--type backend() :: gen_sctp | socket.
+-type backend() :: gen_sctp | socket | tcp.
 %% Dialyzer retains unions with distinct tuple tags. Separate backend and
 %% socket arguments (or fields of the same record) lose that correlation.
--type gen_sctp_socket() :: {gen_sctp, gen_sctp:sctp_socket()}.
+%% The gen_sctp tag covers both backends with the gen_sctp API: kernel SCTP,
+%% and SCTP emulated over TCP.
+-type gen_sctp_socket() :: {gen_sctp, esock_gen_sctp:socket()}.
 -type socket_api_socket() :: {socket, socket:socket()}.
 -type backend_socket() :: gen_sctp_socket() | socket_api_socket().
 -type key() :: {unique, reference()} | {sctp, backend(), [inet:ip_address()], inet:port_number()}.
@@ -143,7 +145,7 @@
 -type config() :: config(backend()).
 -type gen_sctp_state() :: #state{
     socket :: gen_sctp_socket(),
-    config :: config(gen_sctp),
+    config :: config(gen_sctp | tcp),
     pending :: #{reference() => #pending{socket :: gen_sctp_socket()}},
     connects :: [#connect{async :: undefined}]
 }.
@@ -166,7 +168,7 @@ normalize_config(Options) when is_map(Options) ->
     SocketOptions = maps:get(socket_options, Options, []),
     PendingTimeout = maps:get(pending_timeout, Options, ?DEFAULT_PENDING_TIMEOUT),
     MaxPending = maps:get(max_pending, Options, ?DEFAULT_MAX_PENDING),
-    Backend = maps:get(backend, Options, gen_sctp),
+    Backend = maps:get(backend, Options, esock_gen_sctp:default_backend()),
     StartListening = maps:get(start_listening, Options, true),
     RejectUnmatched = maps:get(reject_unmatched, Options, false),
     case
@@ -212,6 +214,7 @@ normalize_config(Options) ->
 
 -spec backend_supported(backend()) -> boolean().
 backend_supported(gen_sctp) -> true;
+backend_supported(tcp) -> true;
 backend_supported(socket) -> esock_socket_api:supported().
 
 acquire(Pid, Owner, Config) ->
@@ -539,7 +542,7 @@ normalize_local_config(
     0 =< LocalPort,
     LocalPort =< 65535,
     is_list(SocketOptions),
-    (Backend =:= gen_sctp orelse Backend =:= socket),
+    (Backend =:= gen_sctp orelse Backend =:= socket orelse Backend =:= tcp),
     is_boolean(StartListening),
     is_boolean(RejectUnmatched),
     (is_integer(PendingTimeout) andalso 0 < PendingTimeout) orelse PendingTimeout =:= infinity,
@@ -701,23 +704,24 @@ socket_option_setting(Name) -> Name.
     {ok, backend_socket(), [inet:ip_address()], inet:port_number()} | {error, term()}.
 open(Config) ->
     case maps:get(backend, Config) of
-        gen_sctp -> open_gen_sctp(Config);
+        gen_sctp -> open_gen_sctp(gen_sctp, Config);
+        tcp -> open_gen_sctp(esock_tcp, Config);
         socket -> open_socket_api(Config)
     end.
 
--spec open_gen_sctp(config(gen_sctp)) ->
+-spec open_gen_sctp(gen_sctp | esock_tcp, config(gen_sctp | tcp)) ->
     {ok, gen_sctp_socket(), [inet:ip_address()], inet:port_number()} | {error, term()}.
-open_gen_sctp(Config) ->
+open_gen_sctp(Module, Config) ->
     LocalAddrs = maps:get(local_addrs, Config),
     LocalPort = maps:get(local_port, Config),
     UserOptions = maps:get(socket_options, Config),
     AddressOptions = [{ip, Address} || Address <- LocalAddrs],
     Options = [binary, {active, once}, {port, LocalPort} | AddressOptions ++ UserOptions],
-    case gen_sctp:open(Options) of
+    case Module:open(Options) of
         {ok, Socket} ->
             ListenResult =
                 case maps:get(start_listening, Config) of
-                    true -> gen_sctp:listen(Socket, true);
+                    true -> esock_gen_sctp:listen(Socket, true);
                     false -> ok
                 end,
             case ListenResult of
@@ -726,11 +730,11 @@ open_gen_sctp(Config) ->
                         {ok, ActualAddrs, ActualPort} ->
                             {ok, {gen_sctp, Socket}, ActualAddrs, ActualPort};
                         {error, Reason} ->
-                            gen_sctp:close(Socket),
+                            esock_gen_sctp:close(Socket),
                             {error, Reason}
                     end;
                 {error, Reason} ->
-                    gen_sctp:close(Socket),
+                    esock_gen_sctp:close(Socket),
                     {error, {listen, Reason}}
             end;
         {error, Reason} ->
@@ -754,10 +758,10 @@ open_socket_api(Config) ->
             Error
     end.
 
--spec socket_names(gen_sctp:sctp_socket(), [inet:ip_address()], inet:port_number()) ->
+-spec socket_names(esock_gen_sctp:socket(), [inet:ip_address()], inet:port_number()) ->
     {ok, [inet:ip_address()], inet:port_number()} | {error, term()}.
 socket_names(Socket, ConfiguredAddrs, ConfiguredPort) ->
-    esock_names:socket(inet:socknames(Socket), ConfiguredAddrs, ConfiguredPort).
+    esock_names:socket(esock_gen_sctp:socknames(Socket), ConfiguredAddrs, ConfiguredPort).
 
 register_peer_route(Lease, Options, Caller, State0) when is_map(Options) ->
     Acceptor = maps:get(acceptor, Options, Caller),
@@ -1113,7 +1117,7 @@ accept_pending(Lease, Caller, PendingRef, Owner, Options, State0) ->
 prepare_handoff({gen_sctp, Socket}, _AssocId, Owner, Options) ->
     PassiveOptions = proplists:delete(active, Options) ++ [{active, false}],
     case inet:setopts(Socket, PassiveOptions) of
-        ok -> gen_sctp:controlling_process(Socket, Owner);
+        ok -> esock_gen_sctp:controlling_process(Socket, Owner);
         {error, _} = Error -> Error
     end;
 prepare_handoff({socket, Socket}, _AssocId, Owner, Options) ->
@@ -1346,7 +1350,7 @@ peer_info(Socket, RemoteAddr, RemotePort, Change, State) ->
     ) ->
         {[inet:ip_address()], inet:port_number()}.
 names({gen_sctp, Socket}, Function, _AssocId, DefaultAddrs, DefaultPort) ->
-    esock_names:association(inet:Function(Socket), DefaultAddrs, DefaultPort);
+    esock_names:association(esock_gen_sctp:Function(Socket), DefaultAddrs, DefaultPort);
 names({socket, Socket}, Function, AssocId, DefaultAddrs, DefaultPort) ->
     Result =
         case Function of
@@ -1357,7 +1361,7 @@ names({socket, Socket}, Function, AssocId, DefaultAddrs, DefaultPort) ->
 
 -spec make_assoc
     (gen_sctp_socket(), gen_sctp:assoc_id(), esock:peer_info()) ->
-        #esock_assoc_ref{backend :: gen_sctp, socket :: gen_sctp:sctp_socket()};
+        #esock_assoc_ref{backend :: gen_sctp, socket :: esock_gen_sctp:socket()};
     (socket_api_socket(), integer(), esock:peer_info()) ->
         #esock_assoc_ref{backend :: socket, socket :: socket:socket(), assoc_id :: integer()}.
 make_assoc({Backend, Socket}, AssocId, Info) ->
@@ -1557,7 +1561,7 @@ sync_listening(#state{listening = Listening, listening_leases = Leases} = State)
     end.
 
 -spec set_listening(backend_socket(), boolean()) -> result().
-set_listening({gen_sctp, Socket}, Enabled) -> gen_sctp:listen(Socket, Enabled);
+set_listening({gen_sctp, Socket}, Enabled) -> esock_gen_sctp:listen(Socket, Enabled);
 set_listening({socket, Socket}, Enabled) -> socket:listen(Socket, Enabled).
 
 -spec rearm
@@ -1655,9 +1659,9 @@ cancel_connect_record(
     (socket_state(), inet:ip_address(), inet:port_number(), [esock:socket_option()]) ->
         esock_socket_api:connect_result().
 connect_init(#state{socket = {gen_sctp, Socket}}, Address, Port, Options) ->
-    case gen_sctp:connectx_init(Socket, [Address], Port, Options) of
+    case esock_gen_sctp:connectx_init(Socket, [Address], Port, Options) of
         {error, enotsup} ->
-            case gen_sctp:connect_init(Socket, Address, Port, Options) of
+            case esock_gen_sctp:connect_init(Socket, Address, Port, Options) of
                 ok -> {ok, undefined};
                 {error, _} = Error -> Error
             end;
@@ -1672,7 +1676,7 @@ connect_init(#state{socket = {socket, Socket}}, Address, Port, Options) ->
         {ok, gen_sctp_socket()} | {error, term()};
     (socket_api_socket(), integer()) -> {ok, socket_api_socket()} | {error, term()}.
 peeloff({gen_sctp, Socket}, AssocId) ->
-    case gen_sctp:peeloff(Socket, AssocId) of
+    case esock_gen_sctp:peeloff(Socket, AssocId) of
         {ok, AssocSocket} -> {ok, {gen_sctp, AssocSocket}};
         {error, _} = Error -> Error
     end;
@@ -1690,7 +1694,7 @@ prepare_peeled({socket, _Socket}) ->
 
 -spec controlling_process(backend_socket(), pid()) -> result().
 controlling_process({gen_sctp, Socket}, Owner) ->
-    gen_sctp:controlling_process(Socket, Owner);
+    esock_gen_sctp:controlling_process(Socket, Owner);
 controlling_process({socket, Socket}, Owner) ->
     esock_socket_api:controlling_process(Socket, Owner).
 
@@ -1700,13 +1704,13 @@ controlling_process({socket, Socket}, Owner) ->
 abort({gen_sctp, _Socket}, undefined) ->
     ok;
 abort({gen_sctp, Socket}, AssocId) ->
-    gen_sctp:abort(Socket, #sctp_assoc_change{assoc_id = AssocId});
+    esock_gen_sctp:abort(Socket, #sctp_assoc_change{assoc_id = AssocId});
 abort({socket, Socket}, AssocId) ->
     esock_socket_api:abort(Socket, AssocId).
 
 -spec close_socket(backend_socket()) -> result().
 close_socket({gen_sctp, Socket}) ->
-    gen_sctp:close(Socket);
+    esock_gen_sctp:close(Socket);
 close_socket({socket, Socket}) ->
     esock_socket_api:close(Socket).
 

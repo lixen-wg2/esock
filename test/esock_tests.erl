@@ -22,10 +22,10 @@ lease_owner_cleanup_test_() ->
     test_case(fun lease_owner_cleanup/0).
 
 dead_listener_port_stops_socket_test_() ->
-    test_case(fun dead_listener_port_stops_socket/0).
+    kernel_test_case(fun dead_listener_port_stops_socket/0).
 
 reopen_while_listener_is_stopping_test_() ->
-    test_case(fun reopen_while_listener_is_stopping/0).
+    kernel_test_case(fun reopen_while_listener_is_stopping/0).
 
 registry_rejects_unexpected_call_test_() ->
     test_case(fun registry_rejects_unexpected_call/0).
@@ -160,14 +160,20 @@ test_case(Test) ->
     {setup, fun setup/0, fun teardown/1, fun(_State) -> Test end}.
 
 socket_test_case(Test) ->
-    case esock_socket_api:supported() of
+    case esock_socket_api:supported() andalso esock_gen:kernel_peers() of
+        true -> test_case(Test);
+        false -> []
+    end.
+
+%% Tests of how esock handles the port of a kernel SCTP socket.
+kernel_test_case(Test) ->
+    case esock_gen:kernel_peers() of
         true -> test_case(Test);
         false -> []
     end.
 
 setup() ->
-    {ok, _} = application:ensure_all_started(esock),
-    ok.
+    esock_gen:start_esock().
 
 teardown(_State) ->
     ok = application:stop(esock).
@@ -176,13 +182,13 @@ teardown(_State) ->
 %% operating system, not how esock supervises the socket it could not
 %% start. The reason has to be matchable for a caller to retry or fail.
 port_in_use() ->
-    {ok, Taken} = gen_sctp:open([{ip, ?LOOPBACK}, {port, 0}]),
+    {ok, Taken} = esock_gen_sctp:open([{ip, ?LOOPBACK}, {port, 0}]),
     {ok, Port} = inet:port(Taken),
     ?assertMatch(
         {error, {open, eaddrinuse}},
         esock:open(#{local_addrs => [?LOOPBACK], local_port => Port})
     ),
-    ok = gen_sctp:close(Taken).
+    ok = esock_gen_sctp:close(Taken).
 
 %% A socket that is started but never leased has nothing that will ever
 %% release it, so it stops by itself. Otherwise a caller that fails
@@ -476,7 +482,7 @@ pending_accept_is_limited_to_acceptor() ->
     ?assertEqual({error, not_owner}, esock:accept(OtherSocket, Pending, self())),
     {ok, Assoc} = esock:accept(Socket, Pending, self()),
     lists:foreach(fun esock:close/1, [Assoc]),
-    gen_sctp:close(Client),
+    esock_gen_sctp:close(Client),
     ok = esock:release(Socket),
     ok = esock:release(OtherSocket).
 
@@ -506,11 +512,11 @@ direct_association_owner() ->
     after ?TIMEOUT ->
         error(owner_data_timeout)
     end,
-    ok = gen_sctp:close(Client),
+    ok = esock_gen_sctp:close(Client),
     ok = esock:release(Socket).
 
 peeled_close_notifies_peer() ->
-    peeled_close_notifies_peer(gen_sctp).
+    peeled_close_notifies_peer(esock_gen_sctp:default_backend()).
 
 peeled_close_notifies_peer(Backend) ->
     ListenPort = free_port(),
@@ -530,7 +536,7 @@ peeled_close_notifies_peer(Backend) ->
         {ok, {_, _, [], #sctp_shutdown_event{}}},
         sctp_recv(Client, ?TIMEOUT)
     ),
-    ok = gen_sctp:close(Client),
+    ok = esock_gen_sctp:close(Client),
     ok = esock:release(Socket).
 
 isolated_association_owners() ->
@@ -570,8 +576,8 @@ isolated_association_owners() ->
         error(independent_owner_timeout)
     end,
     BlockedOwner ! stop,
-    ok = gen_sctp:close(Client1),
-    ok = gen_sctp:close(Client2),
+    ok = esock_gen_sctp:close(Client1),
+    ok = esock_gen_sctp:close(Client2),
     ok = esock:release(Socket).
 
 late_peer_registration() ->
@@ -600,7 +606,7 @@ explicit_listener() ->
     }),
     {ok, ClosedClient} = client_socket(free_port()),
     assert_cannot_connect(ClosedClient, ListenPort),
-    ok = gen_sctp:close(ClosedClient),
+    ok = esock_gen_sctp:close(ClosedClient),
     {ok, Peer} = esock:register_peer(Socket, #{
         remote_addrs => [?LOOPBACK], remote_port => ClientPort
     }),
@@ -617,7 +623,7 @@ explicit_listener() ->
     close_all([Assoc], [Client], Socket).
 
 shared_listener_lease() ->
-    shared_listener_lease(gen_sctp).
+    shared_listener_lease(esock_gen_sctp:default_backend()).
 
 shared_listener_lease(Backend) ->
     ListenPort = free_port(),
@@ -639,11 +645,11 @@ shared_listener_lease(Backend) ->
     ok = esock:listen(Socket1, false),
     {ok, Client} = client_socket(free_port()),
     _AssocId = connect_client(Client, ListenPort),
-    ok = gen_sctp:close(Client),
+    ok = esock_gen_sctp:close(Client),
     ok = esock:listen(Socket2, false),
     {ok, Client2} = client_socket(free_port()),
     assert_cannot_connect(Client2, ListenPort),
-    ok = gen_sctp:close(Client2),
+    ok = esock_gen_sctp:close(Client2),
     ok = esock:release(Socket1),
     ok = esock:release(Socket2).
 
@@ -670,11 +676,11 @@ reject_unmatched_association() ->
     after 100 -> ok
     end,
     ok = esock:unregister_peer(Socket, Peer),
-    ok = gen_sctp:close(Client),
+    ok = esock_gen_sctp:close(Client),
     ok = esock:release(Socket).
 
 assert_cannot_connect(Client, Port) ->
-    case gen_sctp:connect(Client, ?LOOPBACK, Port, [], 500) of
+    case esock_gen_sctp:connect(Client, ?LOOPBACK, Port, [], 500) of
         {ok, #sctp_assoc_change{state = comm_up}} -> error(unexpected_connection);
         {ok, {_, _, _, #sctp_assoc_change{state = comm_up}}} -> error(unexpected_connection);
         _ -> ok
@@ -702,7 +708,7 @@ pending_association_timeout() ->
         ok
     end,
     ok = esock:unregister_peer(Socket, Peer),
-    ok = gen_sctp:close(Client),
+    ok = esock_gen_sctp:close(Client),
     ok = esock:release(Socket).
 
 %% The cap applies to associations no registration has claimed. Both
@@ -744,8 +750,8 @@ pending_association_limit() ->
     end,
     {ok, Assoc1} = esock:accept(Socket, Pending1, self()),
     ok = esock:close(Assoc1),
-    ok = gen_sctp:close(Client1),
-    ok = gen_sctp:close(Client2),
+    ok = esock_gen_sctp:close(Client1),
+    ok = esock_gen_sctp:close(Client2),
     ok = esock:release(Socket).
 
 %% An association already handed to an acceptor is bounded by the handoff
@@ -780,8 +786,8 @@ awaiting_accept_does_not_consume_the_backlog() ->
     {ok, Assoc2} = esock:accept(Socket, Pending2, self()),
     ok = esock:close(Assoc1),
     ok = esock:close(Assoc2),
-    ok = gen_sctp:close(Client1),
-    ok = gen_sctp:close(Client2),
+    ok = esock_gen_sctp:close(Client1),
+    ok = esock_gen_sctp:close(Client2),
     ok = esock:release(Socket).
 
 infinite_pending_timeout() ->
@@ -852,7 +858,7 @@ unaccepted_association_is_closed_after_the_handoff_wait() ->
         sctp_recv(Client, 10 * Wait)
     ),
     ?assertEqual({error, not_found}, esock:accept(Socket, Pending, self())),
-    ok = gen_sctp:close(Client),
+    ok = esock_gen_sctp:close(Client),
     ok = esock:release(Socket).
 
 overlapping_peer_registration() ->
@@ -902,13 +908,13 @@ dead_acceptor_is_removed() ->
 outgoing_association() ->
     ServerPort = free_port(),
     LocalPort = free_port(),
-    {ok, Server} = gen_sctp:open([
+    {ok, Server} = esock_gen_sctp:open([
         binary,
         {active, false},
         {ip, ?LOOPBACK},
         {port, ServerPort}
     ]),
-    ok = gen_sctp:listen(Server, true),
+    ok = esock_gen_sctp:listen(Server, true),
     {ok, Socket} = esock:open(#{local_addrs => [?LOOPBACK], local_port => LocalPort}),
     {ok, ConnectRef} = esock:connect(Socket, #{
         remote_addrs => [?LOOPBACK],
@@ -1246,7 +1252,7 @@ socket_backend_active_n() ->
     close_all([Assoc], [Client], Socket).
 
 split_record_costs_one_credit() ->
-    split_record_costs_one_credit(gen_sctp).
+    split_record_costs_one_credit(esock_gen_sctp:default_backend()).
 
 %% One Active-N credit pays for one whole message, however many reads it
 %% takes. A message larger than the 8 KB the socket backend reads at a
@@ -1399,15 +1405,15 @@ invalid_socket_options() ->
     ok = esock:release(Socket).
 
 client_socket(Port) ->
-    gen_sctp:open([binary, {active, false}, {ip, ?LOOPBACK}, {port, Port}]).
+    esock_gen_sctp:open([binary, {active, false}, {ip, ?LOOPBACK}, {port, Port}]).
 
 server_socket(Port) ->
     server_socket(?LOOPBACK, Port).
 
 server_socket(Address, Port) ->
-    case gen_sctp:open([binary, {active, false}, {ip, Address}, {port, Port}]) of
+    case esock_gen_sctp:open([binary, {active, false}, {ip, Address}, {port, Port}]) of
         {ok, Socket} ->
-            ok = gen_sctp:listen(Socket, true),
+            ok = esock_gen_sctp:listen(Socket, true),
             {ok, Socket};
         {error, _} = Error ->
             Error
@@ -1417,7 +1423,7 @@ connect_client(Socket, Port) ->
     connect_assoc_id(sctp_connect(Socket, ?LOOPBACK, Port, [])).
 
 sctp_connect(Socket, Address, Port, Options) ->
-    apply(gen_sctp, connect, [Socket, Address, Port, Options]).
+    apply(esock_gen_sctp, connect, [Socket, Address, Port, Options]).
 
 connect_assoc_id({ok, #sctp_assoc_change{state = comm_up, assoc_id = AssocId}}) ->
     AssocId;
@@ -1429,10 +1435,10 @@ connect_assoc_id(Other) ->
     error({connect_failed, Other}).
 
 client_send(Socket, AssocId, PPID, Data) ->
-    gen_sctp:send(Socket, #sctp_sndrcvinfo{assoc_id = AssocId, ppid = PPID}, Data).
+    esock_gen_sctp:send(Socket, #sctp_sndrcvinfo{assoc_id = AssocId, ppid = PPID}, Data).
 
 sctp_recv(Socket, Timeout) ->
-    apply(gen_sctp, recv, [Socket, Timeout]).
+    apply(esock_gen_sctp, recv, [Socket, Timeout]).
 
 invalid_esock_call(Function, Args) ->
     apply(esock, Function, Args).
@@ -1530,7 +1536,7 @@ wait_for_backlog(Socket, Count) ->
 
 close_all(Assocs, Sockets, SharedSocket) ->
     lists:foreach(fun esock:close/1, Assocs),
-    lists:foreach(fun gen_sctp:close/1, Sockets),
+    lists:foreach(fun esock_gen_sctp:close/1, Sockets),
     esock:release(SharedSocket).
 
 acceptor_loop() ->
@@ -1576,9 +1582,9 @@ wait_owner_ready(Owner) ->
     end.
 
 free_port() ->
-    {ok, Socket} = gen_sctp:open([binary, {active, false}, {ip, ?LOOPBACK}, {port, 0}]),
+    {ok, Socket} = esock_gen_sctp:open([binary, {active, false}, {ip, ?LOOPBACK}, {port, 0}]),
     {ok, Port} = inet:port(Socket),
-    ok = gen_sctp:close(Socket),
+    ok = esock_gen_sctp:close(Socket),
     Port.
 
 wait_until(Predicate) ->

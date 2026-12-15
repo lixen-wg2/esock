@@ -10,6 +10,16 @@ start_link() ->
 init([]) ->
     Children = [
         #{
+            id => esock_tcp_registry,
+            start => {esock_tcp_registry, start_link, []},
+            type => worker
+        },
+        #{
+            id => esock_tcp_endpoint_sup,
+            start => {esock_tcp_endpoint_sup, start_link, []},
+            type => supervisor
+        },
+        #{
             id => esock_registry,
             start => {esock_registry, start_link, []},
             type => worker

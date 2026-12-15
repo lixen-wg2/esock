@@ -31,8 +31,7 @@ proper_test_() ->
         {timeout, 900, ?_assertEqual([], proper:module(?MODULE, [{numtests, ?NUMTESTS}]))}}.
 
 setup() ->
-    {ok, _Started} = application:ensure_all_started(esock),
-    ok.
+    esock_gen:start_esock().
 
 teardown(_State) ->
     ok = application:stop(esock).
@@ -257,7 +256,7 @@ owner_ready(Association) ->
 %%%===================================================================
 
 skip_without_socket_backend(Body) ->
-    case esock_socket_api:supported() of
+    case esock_socket_api:supported() andalso esock_gen:kernel_peers() of
         true -> Body();
         false -> true
     end.

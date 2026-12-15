@@ -1,10 +1,13 @@
 {application, esock, [
     {description, "Shared SCTP socket and association library"},
     {vsn, "0.3.0"},
-    {registered, [esock_sup, esock_socket_sup, esock_registry]},
+    {registered, [
+        esock_sup, esock_socket_sup, esock_registry, esock_tcp_registry, esock_tcp_endpoint_sup
+    ]},
     {applications, [
         kernel,
         stdlib
     ]},
+    {env, [{default_backend, gen_sctp}]},
     {mod, {esock_app, []}}
 ]}.

@@ -45,8 +45,42 @@ Names deliberately avoid the identifiers that `proper.hrl` imports from
     malformed_notification/0,
     notification_type/0,
     msg_recv/0,
-    is_plain_term/1
+    is_plain_term/1,
+    start_esock/0,
+    kernel_sctp/0,
+    kernel_peers/0
 ]).
+
+-doc """
+Starts esock for a test. Without kernel SCTP, the default backend emulates
+SCTP over TCP, so the tests run there too.
+""".
+start_esock() ->
+    _ = application:load(esock),
+    case kernel_sctp() of
+        true -> ok;
+        false -> ok = application:set_env(esock, default_backend, tcp)
+    end,
+    {ok, _Started} = application:ensure_all_started(esock),
+    ok.
+
+-doc "Whether the kernel provides SCTP.".
+kernel_sctp() ->
+    case gen_sctp:open() of
+        {ok, Socket} ->
+            ok = gen_sctp:close(Socket),
+            true;
+        {error, _} ->
+            false
+    end.
+
+-doc """
+Whether the peers that the tests open are kernel SCTP sockets, as the tests
+of the kernel backends need: the kernel provides SCTP and the default
+backend does not emulate it.
+""".
+kernel_peers() ->
+    kernel_sctp() andalso not esock_gen_sctp:emulated().
 
 -doc """
 True when a generated value holds no unevaluated PropEr type.

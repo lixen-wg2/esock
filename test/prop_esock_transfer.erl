@@ -35,8 +35,7 @@ proper_test_() ->
         {timeout, 900, ?_assertEqual([], proper:module(?MODULE, [{numtests, ?NUMTESTS}]))}}.
 
 setup() ->
-    {ok, _Started} = application:ensure_all_started(esock),
-    ok.
+    esock_gen:start_esock().
 
 teardown(_State) ->
     ok = application:stop(esock).
@@ -47,7 +46,7 @@ teardown(_State) ->
 
 -doc "Every message the peer sends is delivered once, whole and in order within its stream.".
 prop_incoming_messages_arrive_intact() ->
-    incoming_messages_arrive_intact(gen_sctp).
+    incoming_messages_arrive_intact(esock_gen_sctp:default_backend()).
 
 -doc """
 The socket backend frames received messages like `gen_sctp` does.
@@ -63,7 +62,7 @@ prop_incoming_messages_arrive_intact_on_the_socket_backend() ->
 
 -doc "Every message esock sends reaches the peer once, whole and in order within its stream.".
 prop_outgoing_messages_arrive_intact() ->
-    outgoing_messages_arrive_intact(gen_sctp).
+    outgoing_messages_arrive_intact(esock_gen_sctp:default_backend()).
 
 prop_outgoing_messages_arrive_intact_on_the_socket_backend() ->
     outgoing_messages_arrive_intact(socket).
@@ -79,7 +78,7 @@ incoming_messages_arrive_intact(Backend) ->
         with_association(Backend, fun(Assoc, Client, ClientAssocId) ->
             lists:foreach(
                 fun({Stream, PPID, Payload}) ->
-                    ok = gen_sctp:send(
+                    ok = esock_gen_sctp:send(
                         Client,
                         #sctp_sndrcvinfo{
                             assoc_id = ClientAssocId, stream = Stream, ppid = PPID
@@ -144,7 +143,9 @@ by_stream(Messages) ->
 %%%===================================================================
 
 with_association(Backend, Body) ->
-    case esock_socket_api:supported() orelse Backend =:= gen_sctp of
+    case
+        Backend =/= socket orelse (esock_socket_api:supported() andalso esock_gen:kernel_peers())
+    of
         false ->
             true;
         true ->
@@ -158,7 +159,7 @@ with_association(Backend, Body) ->
             {ok, PeerRef} = esock:register_peer(Socket, #{
                 remote_addrs => [?LOOPBACK], remote_port => ClientPort
             }),
-            {ok, Client} = gen_sctp:open([
+            {ok, Client} = esock_gen_sctp:open([
                 binary,
                 {active, false},
                 {ip, ?LOOPBACK},
@@ -167,7 +168,7 @@ with_association(Backend, Body) ->
                 {recbuf, 1024 * 1024}
             ]),
             try
-                {ok, Change} = gen_sctp:connect(Client, ?LOOPBACK, ListenPort, []),
+                {ok, Change} = esock_gen_sctp:connect(Client, ?LOOPBACK, ListenPort, []),
                 ClientAssocId = assoc_id(Change),
                 {ok, Assoc} = accept(Socket, PeerRef),
                 ok = esock:activate(Assoc, true),
@@ -177,7 +178,7 @@ with_association(Backend, Body) ->
                     esock:close(Assoc)
                 end
             after
-                gen_sctp:close(Client),
+                esock_gen_sctp:close(Client),
                 esock:release(Socket)
             end
     end.
@@ -250,7 +251,7 @@ peer_receive_messages(Client, Count) ->
 peer_receive_messages(_Client, 0, Acc) ->
     Acc;
 peer_receive_messages(Client, Count, Acc) ->
-    case gen_sctp:recv(Client, ?TIMEOUT) of
+    case esock_gen_sctp:recv(Client, ?TIMEOUT) of
         {ok, {_Address, _Port, [#sctp_sndrcvinfo{} = Info], Payload}} when is_binary(Payload) ->
             Received = {
                 Info#sctp_sndrcvinfo.stream, Info#sctp_sndrcvinfo.ppid, Payload
@@ -263,7 +264,7 @@ peer_receive_messages(Client, Count, Acc) ->
     end.
 
 peer_extra_messages(Client) ->
-    case gen_sctp:recv(Client, ?QUIET) of
+    case esock_gen_sctp:recv(Client, ?QUIET) of
         {ok, {_Address, _Port, [#sctp_sndrcvinfo{} = Info], Payload}} when is_binary(Payload) ->
             Received = {
                 Info#sctp_sndrcvinfo.stream, Info#sctp_sndrcvinfo.ppid, Payload
@@ -291,7 +292,7 @@ flush() ->
 free_ports(Count) ->
     Sockets = [
         begin
-            {ok, Socket} = gen_sctp:open([{ip, ?LOOPBACK}, {port, 0}]),
+            {ok, Socket} = esock_gen_sctp:open([{ip, ?LOOPBACK}, {port, 0}]),
             Socket
         end
      || _ <- lists:seq(1, Count)
@@ -303,5 +304,5 @@ free_ports(Count) ->
         end
      || Socket <- Sockets
     ],
-    lists:foreach(fun gen_sctp:close/1, Sockets),
+    lists:foreach(fun esock_gen_sctp:close/1, Sockets),
     Ports.

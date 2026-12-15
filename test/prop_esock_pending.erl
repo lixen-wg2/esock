@@ -39,8 +39,7 @@ proper_test_() ->
         {timeout, 900, ?_assertEqual([], proper:module(?MODULE, [{numtests, ?NUMTESTS}]))}}.
 
 setup() ->
-    {ok, _Started} = application:ensure_all_started(esock),
-    ok.
+    esock_gen:start_esock().
 
 teardown(_State) ->
     ok = application:stop(esock).
@@ -305,19 +304,19 @@ connect_clients_with_ports_registered(Socket, ListenPort, Count) ->
     {Clients, Ports}.
 
 connect_client(ListenPort, ClientPort) ->
-    {ok, Client} = gen_sctp:open([
+    {ok, Client} = esock_gen_sctp:open([
         binary, {active, false}, {ip, ?LOOPBACK}, {port, ClientPort}
     ]),
-    {ok, _Change} = gen_sctp:connect(Client, ?LOOPBACK, ListenPort, []),
+    {ok, _Change} = esock_gen_sctp:connect(Client, ?LOOPBACK, ListenPort, []),
     Client.
 
 close_clients(Clients) ->
-    lists:foreach(fun gen_sctp:close/1, Clients).
+    lists:foreach(fun esock_gen_sctp:close/1, Clients).
 
 %% Whether the peer still has a live association, which is the only way a
 %% peer can tell that the listener kept it.
 still_associated(Client) ->
-    case gen_sctp:recv(Client, 0) of
+    case esock_gen_sctp:recv(Client, 0) of
         {error, timeout} -> true;
         {ok, {_Address, _Port, _Ancillary, #sctp_assoc_change{state = comm_lost}}} -> false;
         {ok, {_Address, _Port, _Ancillary, #sctp_shutdown_event{}}} -> false;
@@ -351,7 +350,7 @@ flush() ->
 free_ports(Count) ->
     Sockets = [
         begin
-            {ok, Socket} = gen_sctp:open([{ip, ?LOOPBACK}, {port, 0}]),
+            {ok, Socket} = esock_gen_sctp:open([{ip, ?LOOPBACK}, {port, 0}]),
             Socket
         end
      || _ <- lists:seq(1, Count)
@@ -363,5 +362,5 @@ free_ports(Count) ->
         end
      || Socket <- Sockets
     ],
-    lists:foreach(fun gen_sctp:close/1, Sockets),
+    lists:foreach(fun esock_gen_sctp:close/1, Sockets),
     Ports.
