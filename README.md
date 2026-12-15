@@ -57,6 +57,11 @@ backends. If SCTP then reports that it has abandoned the message, or that the
 association was lost or restarted, the held pieces are discarded instead of
 being joined to the next message.
 
+A message held in pieces is limited to 16 MiB. Exceeding that limit drops the
+held pieces, stops active delivery and reports
+`{socket_error, AssocId, {message_too_large, 16777216}}`. Close the association
+after this error.
+
 ## Basic use
 
 Start the application and acquire a listening socket:
@@ -243,6 +248,10 @@ receive
         error(Reason)
 end.
 ```
+
+The `connect_options` list uses the same reserved option rules as
+`socket_options`: active delivery, payload mode, local binding, socket type,
+and SCTP event subscriptions are managed by esock and cannot be overridden.
 
 Canceling an outgoing setup permits a new attempt to the same endpoint. The
 replacement gets its `ConnectRef` immediately. When the kernel has not assigned

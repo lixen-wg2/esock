@@ -76,6 +76,7 @@
 -type decode_result() :: {ok, esock:decoded_sctp_message()} | ignore.
 -type recv_state() :: #{
     assoc_id := assoc_id(),
+    generation := reference(),
     remaining := pos_integer() | infinity,
     notify_passive := boolean(),
     select_info := async_info() | undefined
@@ -83,6 +84,7 @@
 
 -define(RECV_STATE(Socket), {?MODULE, recv_state, Socket}).
 -define(PARTIAL_RECORD(Socket), {?MODULE, partial_record, Socket}).
+-define(MAX_MESSAGE_SIZE, 16 * 1024 * 1024).
 -define(RECV_CTRL_SIZE, 1024).
 
 -spec open(
@@ -418,6 +420,7 @@ start_receive(Socket, AssocId, Remaining, NotifyPassive) ->
         ok ->
             put(?RECV_STATE(Socket), #{
                 assoc_id => AssocId,
+                generation => make_ref(),
                 remaining => Remaining,
                 notify_passive => NotifyPassive,
                 select_info => undefined
@@ -445,7 +448,8 @@ arm_receive(Socket, AssocId) ->
         {error, _} = Error ->
             Error;
         Result ->
-            self() ! {?MODULE, Socket, recv, AssocId, Result},
+            %% A queued result must not consume credit from a later activation.
+            self() ! {?MODULE, Socket, recv, AssocId, {receive_generation(Socket), Result}},
             ok
     end.
 
@@ -516,38 +520,51 @@ decode_sctp(Socket, AssocId, {'$socket', Socket, abort, {Handle, Reason}}) ->
         true -> receive_error(Socket, AssocId, Reason);
         false -> ignore
     end;
+decode_sctp(Socket, AssocId, {?MODULE, Socket, recv, AssocId, {Generation, Result}}) when
+    is_reference(Generation)
+->
+    decode_recv_result(Socket, AssocId, Generation, Result);
 decode_sctp(Socket, AssocId, {?MODULE, Socket, recv, AssocId, Result}) ->
     decode_recv_result(Socket, AssocId, Result);
 decode_sctp(_Socket, _AssocId, _Message) ->
     ignore.
 
 -spec decode_recv_result(socket:socket(), assoc_id(), recv_result()) -> decode_result().
-decode_recv_result(Socket, _AssocId, {select, SelectInfo}) ->
+decode_recv_result(Socket, AssocId, Result) ->
+    decode_recv_result(Socket, AssocId, receive_generation(Socket), Result).
+
+decode_recv_result(Socket, _AssocId, _Generation, {select, SelectInfo}) ->
     store_select_info(Socket, SelectInfo),
     ignore;
-decode_recv_result(Socket, _AssocId, {completion, CompletionInfo}) ->
+decode_recv_result(Socket, _AssocId, _Generation, {completion, CompletionInfo}) ->
     store_select_info(Socket, CompletionInfo),
     ignore;
-decode_recv_result(Socket, AssocId, {select_read, {SelectInfo, Message}}) ->
+decode_recv_result(Socket, AssocId, Generation, {select_read, {SelectInfo, Message}}) ->
     store_select_info(Socket, SelectInfo),
-    consume_message(Socket, AssocId, Message);
-decode_recv_result(Socket, AssocId, {ok, Message}) ->
-    consume_message(Socket, AssocId, Message);
-decode_recv_result(Socket, AssocId, {error, Reason}) ->
-    receive_error(Socket, AssocId, Reason);
-decode_recv_result(Socket, AssocId, Message) when is_map(Message) ->
-    consume_message(Socket, AssocId, Message).
+    consume_message(Socket, AssocId, Generation, Message);
+decode_recv_result(Socket, AssocId, Generation, {ok, Message}) ->
+    consume_message(Socket, AssocId, Generation, Message);
+decode_recv_result(Socket, AssocId, Generation, {error, Reason}) ->
+    case receive_generation(Socket) of
+        Generation -> receive_error(Socket, AssocId, Reason);
+        _ -> ignore
+    end;
+decode_recv_result(Socket, AssocId, Generation, Message) when is_map(Message) ->
+    consume_message(Socket, AssocId, Generation, Message).
 
--spec consume_message(socket:socket(), assoc_id(), socket:msg_recv()) -> decode_result().
-consume_message(Socket, AssocId, Message) ->
+-spec consume_message(socket:socket(), assoc_id(), reference() | undefined, socket:msg_recv()) ->
+    decode_result().
+consume_message(Socket, AssocId, Generation, Message) ->
     case reassemble(Socket, Message) of
         {ok, Complete} ->
             Result = association_message(Complete, AssocId),
-            consume_credit(Socket),
+            consume_credit(Socket, Generation),
             Result;
         partial ->
-            resume_partial(Socket),
-            ignore
+            resume_partial(Socket, Generation),
+            ignore;
+        {error, Reason} ->
+            receive_error(Socket, AssocId, Reason)
     end.
 
 -doc """
@@ -558,10 +575,11 @@ buffer at a time and marks only the last piece of a message with `eor`. A
 piece without `eor` is a fragment of a larger message: delivering it would
 hand a protocol decoder a truncated message, so it is held until the
 record ends. The first piece carries the address and send parameters for
-the whole message.
+the whole message. A message held in pieces is limited to 16 MiB; beyond
+that the pieces are dropped and `{message_too_large, Limit}` is returned.
 """.
 -spec reassemble(socket:socket(), socket:msg_recv()) ->
-    {ok, socket:msg_recv()} | partial.
+    {ok, socket:msg_recv()} | partial | {error, {message_too_large, pos_integer()}}.
 reassemble(Socket, #{notification := Notification} = Message) ->
     case ends_partial_delivery(normalize_notification(Notification)) of
         true -> erase(?PARTIAL_RECORD(Socket));
@@ -573,16 +591,27 @@ reassemble(Socket, #{iov := IOV} = Message) ->
         {undefined, true} ->
             {ok, Message};
         {undefined, false} ->
-            put(?PARTIAL_RECORD(Socket), {Message, [IOV]}),
-            partial;
-        {{First, Pieces}, true} ->
-            {ok, First#{iov => lists:append(lists:reverse([IOV | Pieces]))}};
-        {{First, Pieces}, false} ->
-            put(?PARTIAL_RECORD(Socket), {First, [IOV | Pieces]}),
-            partial
+            hold_piece(Socket, Message, [IOV], iolist_size(IOV));
+        {{First, Pieces, Size}, EndOfRecord} ->
+            case Size + iolist_size(IOV) of
+                Total when Total > ?MAX_MESSAGE_SIZE ->
+                    {error, {message_too_large, ?MAX_MESSAGE_SIZE}};
+                _Total when EndOfRecord ->
+                    {ok, First#{iov => lists:append(lists:reverse([IOV | Pieces]))}};
+                Total ->
+                    hold_piece(Socket, First, [IOV | Pieces], Total)
+            end
     end;
 reassemble(_Socket, Message) ->
     {ok, Message}.
+
+-spec hold_piece(socket:socket(), socket:msg_recv(), [[binary()]], non_neg_integer()) ->
+    partial | {error, {message_too_large, pos_integer()}}.
+hold_piece(_Socket, _First, _Pieces, Size) when Size > ?MAX_MESSAGE_SIZE ->
+    {error, {message_too_large, ?MAX_MESSAGE_SIZE}};
+hold_piece(Socket, First, Pieces, Size) ->
+    put(?PARTIAL_RECORD(Socket), {First, Pieces, Size}),
+    partial.
 
 %% A message whose flags are not reported is treated as complete, which
 %% keeps the behaviour of releases that do not return them.
@@ -631,15 +660,13 @@ normalize_notification(Notification) ->
     Notification.
 
 %% Active-N credit counts messages, not reads, so a fragment re-arms the
-%% receive without spending any.
--spec resume_partial(socket:socket()) -> ok.
-resume_partial(Socket) ->
+%% receive without spending any. A fragment that an earlier activation
+%% queued does not re-arm a later one.
+-spec resume_partial(socket:socket(), reference() | undefined) -> ok.
+resume_partial(Socket, Generation) ->
     case get(?RECV_STATE(Socket)) of
-        State when is_map(State) ->
-            _ = continue_receive(Socket, State),
-            ok;
-        _ ->
-            ok
+        #{generation := Generation} = State -> continue_receive(Socket, State);
+        _ -> ok
     end.
 
 -spec association_message(socket:msg_recv(), assoc_id()) -> decode_result().
@@ -649,13 +676,13 @@ association_message(Message, AssocId) ->
         Result -> Result
     end.
 
-consume_credit(Socket) ->
+consume_credit(Socket, Generation) ->
     case get(?RECV_STATE(Socket)) of
-        #{remaining := infinity} = State ->
+        #{generation := Generation, remaining := infinity} = State ->
             continue_receive(Socket, State);
-        #{remaining := Remaining} = State when Remaining > 1 ->
+        #{generation := Generation, remaining := Remaining} = State when Remaining > 1 ->
             continue_receive(Socket, State#{remaining => Remaining - 1});
-        #{notify_passive := NotifyPassive} = State ->
+        #{generation := Generation, notify_passive := NotifyPassive} = State ->
             maybe_cancel_select(Socket, State),
             erase(?RECV_STATE(Socket)),
             _ = socket:setopt(Socket, {otp, select_read}, false),
@@ -667,8 +694,7 @@ consume_credit(Socket) ->
             ok
     end.
 
--spec continue_receive(socket:socket(), recv_state()) ->
-    ok | {?MODULE, socket:socket(), recv, assoc_id(), {error, term()}}.
+-spec continue_receive(socket:socket(), recv_state()) -> ok.
 continue_receive(Socket, State) ->
     put(?RECV_STATE(Socket), State),
     case maps:get(select_info, State, undefined) of
@@ -677,10 +703,20 @@ continue_receive(Socket, State) ->
                 ok ->
                     ok;
                 {error, _} = Error ->
-                    self() ! {?MODULE, Socket, recv, maps:get(assoc_id, State), Error}
+                    self() !
+                        {?MODULE, Socket, recv, maps:get(assoc_id, State), {
+                            maps:get(generation, State), Error
+                        }},
+                    ok
             end;
         _ ->
             ok
+    end.
+
+receive_generation(Socket) ->
+    case get(?RECV_STATE(Socket)) of
+        #{generation := Generation} -> Generation;
+        _ -> undefined
     end.
 
 -spec maybe_cancel_select(socket:socket(), recv_state()) -> ok.
@@ -722,6 +758,7 @@ select_handle(_) -> undefined.
 -spec receive_error(socket:socket(), assoc_id(), term()) -> {ok, {event, term()}}.
 receive_error(Socket, AssocId, Reason) ->
     deactivate(Socket),
+    erase(?PARTIAL_RECORD(Socket)),
     {ok, {event, {socket_error, AssocId, Reason}}}.
 
 -spec socket_message(socket:msg_recv(), assoc_id() | undefined) ->
@@ -802,6 +839,8 @@ notification_record(#{type := partial_delivery_event} = Notification) ->
         indication = maps:get(indication, Notification, partial_delivery_aborted),
         assoc_id = maps:get(assoc_id, Notification, 0)
     };
+notification_record(#{type := partial_delivery} = Notification) ->
+    notification_record(Notification#{type => partial_delivery_event});
 notification_record(Notification) ->
     Notification.
 
