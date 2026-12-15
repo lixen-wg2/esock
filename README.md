@@ -73,6 +73,13 @@ Start the application and acquire a listening socket:
 Calls with the same non-zero local address set and port acquire separate leases
 on the same socket. Port `0` always creates a distinct socket.
 
+esock manages active delivery, the payload mode, the local binding, the socket
+type, and the SCTP event subscriptions itself, so `socket_options` cannot
+contain `active`, `binary`, `list`, `mode`, `ip`, `ifaddr`, `port`, `type`, or
+`sctp_events`. The same rule applies to `connect_options` and to the options
+passed to `esock:accept/4`. `esock:setopts/2` accepts `active` and rejects the
+rest.
+
 By default the socket listens immediately. An endpoint that must reject SCTP
 connections while disabled can start paused and control its lease explicitly:
 
@@ -125,6 +132,11 @@ Register a fixed peer before it connects:
     acceptor => self()
 }).
 ```
+
+`remote_addrs` lists the peer's own addresses, so it cannot contain the
+unspecified address (`any`, `{0, 0, 0, 0}`, or `{0, 0, 0, 0, 0, 0, 0, 0}`). Use
+`remote_addrs => any` to accept the peer from any address. The same rule applies
+to the `remote_addrs` of `esock:connect/2`.
 
 The registration is one-shot. The acceptor receives a setup message for the
 next matching association:

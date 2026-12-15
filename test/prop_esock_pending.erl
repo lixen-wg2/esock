@@ -95,8 +95,7 @@ prop_the_backlog_is_emptied_by_pending_timeout() ->
         integer(1, 3),
         with_listener(#{max_pending => 8, pending_timeout => 50}, fun(Port, _Socket) ->
             Clients = connect_clients(Port, Waiting),
-            timer:sleep(?SETTLE),
-            Surviving = [Client || Client <- Clients, still_associated(Client)],
+            Surviving = [Client || Client <- Clients, not association_ends(Client, ?TIMEOUT)],
             close_clients(Clients),
             equals([], Surviving)
         end)
@@ -319,11 +318,31 @@ close_clients(Clients) ->
 still_associated(Client) ->
     case gen_sctp:recv(Client, 0) of
         {error, timeout} -> true;
-        {ok, {_Address, _Port, _Ancillary, #sctp_assoc_change{state = comm_lost}}} -> false;
-        {ok, {_Address, _Port, _Ancillary, #sctp_shutdown_event{}}} -> false;
-        {error, _Reason} -> false;
-        {ok, _Other} -> true
+        Received -> not ends_association(Received)
     end.
+
+%% Whether the peer sees its association end within Timeout. A fixed delay
+%% is not enough: when the VM pauses past both the listener's timer and the
+%% delay, the test process can look before the listener has dropped the
+%% association.
+association_ends(Client, Timeout) ->
+    association_ends_by(Client, erlang:monotonic_time(millisecond) + Timeout).
+
+association_ends_by(Client, Deadline) ->
+    Remaining = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    case gen_sctp:recv(Client, Remaining) of
+        {error, timeout} -> false;
+        Received -> ends_association(Received) orelse association_ends_by(Client, Deadline)
+    end.
+
+ends_association({ok, {_Address, _Port, _Ancillary, #sctp_assoc_change{state = comm_lost}}}) ->
+    true;
+ends_association({ok, {_Address, _Port, _Ancillary, #sctp_shutdown_event{}}}) ->
+    true;
+ends_association({ok, _Other}) ->
+    false;
+ends_association({error, _Reason}) ->
+    true.
 
 %% Register for a waiting association and confirm it is handed over.
 collect_association(Socket, ClientPort) ->

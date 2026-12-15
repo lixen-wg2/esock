@@ -37,6 +37,7 @@ the association owner; payload does not pass through the shared socket process.
 
 -export_type([
     address/0,
+    remote_address/0,
     port_number/0,
     socket_ref/0,
     association/0,
@@ -54,6 +55,8 @@ the association owner; payload does not pass through the shared socket process.
 ]).
 
 -type address() :: inet:ip_address() | loopback | any.
+%% A peer's own address, so never the unspecified address.
+-type remote_address() :: inet:ip_address() | loopback.
 -type port_number() :: inet:port_number().
 -opaque socket_ref() :: #esock_socket_ref{}.
 -opaque association() :: esock_assoc().
@@ -74,13 +77,13 @@ the association owner; payload does not pass through the shared socket process.
 }.
 
 -type peer_options() :: #{
-    remote_addrs => [address()] | any,
+    remote_addrs => [remote_address()] | any,
     remote_port => port_number() | any,
     acceptor => pid()
 }.
 
 -type connect_options() :: #{
-    remote_addrs := [address()],
+    remote_addrs := [remote_address()],
     remote_port := port_number(),
     owner => pid(),
     connect_options => [socket_option()]
@@ -207,23 +210,24 @@ Transfer a pending association and set passive options before handoff.
 
 The new owner must call `activate/2` after handoff to enable active delivery.
 An `active` option is rejected because it cannot be applied before the owner
-controls the socket.
+controls the socket. The other options esock reserves are rejected as well,
+and a rejected call leaves the association pending.
 """.
 -spec accept(socket_ref(), reference(), pid(), [socket_option()]) ->
     {ok, association()} | {error, term()}.
 accept(#esock_socket_ref{pid = Pid, lease = Lease}, PendingRef, Owner, Options) when
-    is_pid(Owner), is_list(Options)
+    is_pid(Owner), ?IS_PROPER_LIST(Options)
 ->
-    case proplists:is_defined(active, Options) of
+    case esock_socket:valid_socket_options(Options) of
         true ->
+            esock_socket:accept(Pid, Lease, PendingRef, Owner, Options);
+        false ->
             {error,
                 {invalid_accept_options, #{
                     pending_ref => PendingRef,
                     owner => Owner,
                     options => Options
-                }}};
-        false ->
-            esock_socket:accept(Pid, Lease, PendingRef, Owner, Options)
+                }}}
     end;
 accept(#esock_socket_ref{}, PendingRef, Owner, Options) ->
     {error,
@@ -236,18 +240,28 @@ accept(#esock_socket_ref{}, PendingRef, Owner, Options) ->
 -doc "Configure active delivery on an association owned by the caller.".
 -spec activate(association(), active_mode()) -> ok | {error, term()}.
 activate(Assoc, Active) ->
-    setopts(Assoc, [{active, Active}]).
+    set_association_options(Assoc, [{active, Active}]).
 
--doc "Set options on a peeled association socket.".
+-doc """
+Set options on a peeled association socket.
+
+The options esock reserves are rejected, except `active`.
+""".
 -spec setopts(association(), [socket_option()]) -> ok | {error, term()}.
-setopts(#esock_assoc_ref{backend = gen_sctp, socket = Socket}, Options) when is_list(Options) ->
-    inet:setopts(Socket, Options);
-setopts(#esock_assoc_ref{backend = socket, socket = Socket, assoc_id = AssocId}, Options) when
-    is_list(Options)
-->
-    esock_socket_api:association_setopts(Socket, AssocId, Options);
+setopts(#esock_assoc_ref{} = Assoc, Options) when ?IS_PROPER_LIST(Options) ->
+    case esock_socket:valid_socket_options(proplists:delete(active, Options)) of
+        true -> set_association_options(Assoc, Options);
+        false -> {error, {invalid_socket_options, Options}}
+    end;
 setopts(#esock_assoc_ref{}, Options) ->
     {error, {invalid_socket_options, Options}}.
+
+set_association_options(#esock_assoc_ref{backend = gen_sctp, socket = Socket}, Options) ->
+    inet:setopts(Socket, Options);
+set_association_options(
+    #esock_assoc_ref{backend = socket, socket = Socket, assoc_id = AssocId}, Options
+) ->
+    esock_socket_api:association_setopts(Socket, AssocId, Options).
 
 -doc "Send on stream zero using the association's default send parameters.".
 -spec send(association(), binary()) -> ok | {error, term()}.

@@ -36,6 +36,21 @@ registry_restart_stops_registered_sockets_test_() ->
 open_without_registry_returns_error_test_() ->
     test_case(fun open_without_registry_returns_error/0).
 
+registry_survives_a_socket_crash_during_acquire_test_() ->
+    test_case(fun registry_survives_a_socket_crash_during_acquire/0).
+
+socket_crash_during_a_call_returns_an_error_test_() ->
+    test_case(fun socket_crash_during_a_call_returns_an_error/0).
+
+malformed_options_leave_shared_processes_running_test_() ->
+    test_case(fun malformed_options_leave_shared_processes_running/0).
+
+raising_options_leave_the_listener_running_test_() ->
+    test_case(fun() -> raising_options_leave_the_listener_running(gen_sctp) end).
+
+socket_raising_options_leave_the_listener_running_test_() ->
+    socket_test_case(fun() -> raising_options_leave_the_listener_running(socket) end).
+
 fixed_peer_routing_test_() ->
     test_case(fun fixed_peer_routing/0).
 
@@ -149,6 +164,18 @@ unsupported_socket_backend_test_() ->
 
 invalid_socket_options_test_() ->
     test_case(fun invalid_socket_options/0).
+
+reserved_connect_options_test_() ->
+    test_case(fun() -> reserved_connect_options(gen_sctp) end).
+
+socket_reserved_connect_options_test_() ->
+    socket_test_case(fun() -> reserved_connect_options(socket) end).
+
+reserved_association_options_test_() ->
+    test_case(fun() -> reserved_association_options(gen_sctp) end).
+
+socket_reserved_association_options_test_() ->
+    socket_test_case(fun() -> reserved_association_options(socket) end).
 
 unleased_socket_releases_its_port_test_() ->
     {timeout, 10, test_case(fun unleased_socket_releases_its_port/0)}.
@@ -363,14 +390,166 @@ reopen_while_listener_is_stopping() ->
 
 %% Whether a call to acquire a lease is waiting in the socket's mailbox.
 acquire_queued(SocketPid) ->
+    call_queued(SocketPid, acquire).
+
+%% Whether a call of this kind is waiting in the socket's mailbox.
+call_queued(SocketPid, Kind) ->
     {messages, Messages} = process_info(SocketPid, messages),
     lists:any(
         fun
-            ({'$gen_call', _From, {acquire, _Owner, _Config}}) -> true;
+            ({'$gen_call', _From, Request}) when element(1, Request) =:= Kind -> true;
             (_Message) -> false
         end,
         Messages
     ).
+
+%% A listener can stop for a reason of its own while the registry waits on
+%% it for a lease. The registry must answer with a replacement rather than
+%% crash, which would take every other listener down with it.
+registry_survives_a_socket_crash_during_acquire() ->
+    Port = free_port(),
+    Options = #{local_addrs => [?LOOPBACK], local_port => Port},
+    {ok, Unrelated} = esock:open(#{local_addrs => [?LOOPBACK], local_port => 0}),
+    {ok, Socket} = esock:open(Options),
+    SocketPid = esock:socket_id(Socket),
+    Registry = whereis(esock_registry),
+    ok = sys:suspend(SocketPid),
+    Parent = self(),
+    Opener = spawn(fun() ->
+        Parent ! {reopened, self(), outcome(fun() -> esock:open(Options) end)},
+        receive
+            stop -> ok
+        end
+    end),
+    ok = wait_until(fun() -> acquire_queued(SocketPid) end),
+    ok = sys:terminate(SocketPid, crashed),
+    Reopened =
+        receive
+            {reopened, Opener, Result} -> Result
+        after ?TIMEOUT ->
+            error(reopen_timeout)
+        end,
+    ?assertMatch({ok, _}, Reopened),
+    {ok, Replacement} = Reopened,
+    ?assertNotEqual(SocketPid, esock:socket_id(Replacement)),
+    ?assertEqual(Registry, whereis(esock_registry)),
+    ?assert(is_process_alive(esock:socket_id(Unrelated))),
+    ok = esock:release(Replacement),
+    Opener ! stop,
+    ok = esock:release(Unrelated).
+
+%% A lease holder waiting on a listener that stops is told the socket is
+%% stopping, whatever the reason, instead of being crashed by the call.
+socket_crash_during_a_call_returns_an_error() ->
+    {ok, Socket} = esock:open(#{local_addrs => [?LOOPBACK], local_port => free_port()}),
+    SocketPid = esock:socket_id(Socket),
+    ok = sys:suspend(SocketPid),
+    Parent = self(),
+    Caller = spawn(fun() ->
+        Register = fun() -> esock:register_peer(Socket, #{remote_port => 2905}) end,
+        Parent ! {registered, self(), outcome(Register)}
+    end),
+    ok = wait_until(fun() -> call_queued(SocketPid, register_peer) end),
+    ok = sys:terminate(SocketPid, crashed),
+    receive
+        {registered, Caller, Result} ->
+            ?assertEqual({error, socket_stopping}, Result)
+    after ?TIMEOUT ->
+        error(register_timeout)
+    end.
+
+%% A caller's malformed options are its own error. The registry and the
+%% listener are shared, so they answer it and keep serving everyone else.
+malformed_options_leave_shared_processes_running() ->
+    Port = free_port(),
+    Options = #{local_addrs => [?LOOPBACK], local_port => Port},
+    {ok, Socket} = esock:open(Options),
+    Registry = whereis(esock_registry),
+    SocketPid = esock:socket_id(Socket),
+    Malformed = [{sctp_nodelay, true} | malformed],
+    Remote = #{remote_addrs => [?LOOPBACK], remote_port => 2905},
+    ?assertMatch(
+        {error, {invalid_socket_options, _}},
+        invalid_esock_call(open, [Options#{socket_options => Malformed}])
+    ),
+    ?assertMatch(
+        {error, {invalid_socket_options, _}},
+        invalid_esock_call(open, [Options#{local_addrs => [?LOOPBACK | malformed]}])
+    ),
+    ?assertMatch(
+        {error, {invalid_peer_options, _}},
+        invalid_esock_call(register_peer, [
+            Socket, Remote#{remote_addrs => [?LOOPBACK | malformed]}
+        ])
+    ),
+    ?assertMatch(
+        {error, {invalid_connect_options, _}},
+        invalid_esock_call(connect, [Socket, Remote#{remote_addrs => [?LOOPBACK | malformed]}])
+    ),
+    ?assertMatch(
+        {error, {invalid_connect_options, _}},
+        invalid_esock_call(connect, [Socket, Remote#{connect_options => Malformed}])
+    ),
+    ?assertMatch(
+        {error, {invalid_accept_options, _}},
+        invalid_esock_call(accept, [Socket, make_ref(), self(), Malformed])
+    ),
+    ?assertEqual(Registry, whereis(esock_registry)),
+    ?assert(is_process_alive(SocketPid)),
+    ?assertEqual({ok, {[?LOOPBACK], Port}}, esock:socknames(Socket)),
+    ok = esock:release(Socket).
+
+%% Some malformed option values make OTP raise rather than return an
+%% error. The shared listener applies the options for an outgoing
+%% association and for a handoff, and must survive them.
+raising_options_leave_the_listener_running(Backend) ->
+    ListenPort = free_port(),
+    ClientPort = free_port(),
+    NextClientPort = free_port(),
+    {ok, Socket} = esock:open(#{
+        backend => Backend,
+        local_addrs => [?LOOPBACK],
+        local_port => ListenPort
+    }),
+    SocketPid = esock:socket_id(Socket),
+    Raising = [raising_option(Backend)],
+    {ok, Server} = server_socket(0),
+    {ok, ServerPort} = inet:port(Server),
+    ?assertMatch(
+        {error, _},
+        esock:connect(Socket, #{
+            remote_addrs => [?LOOPBACK],
+            remote_port => ServerPort,
+            connect_options => Raising
+        })
+    ),
+    {ok, Peer} = esock:register_peer(Socket, #{
+        remote_addrs => [?LOOPBACK],
+        remote_port => ClientPort
+    }),
+    {ok, Client} = client_socket(ClientPort),
+    _AssocId = connect_client(Client, ListenPort),
+    {Pending, _Info} = receive_pending(Peer),
+    ?assertMatch({error, {handoff, _}}, esock:accept(Socket, Pending, self(), Raising)),
+    ?assert(is_process_alive(SocketPid)),
+    {ok, NextPeer} = esock:register_peer(Socket, #{
+        remote_addrs => [?LOOPBACK],
+        remote_port => NextClientPort
+    }),
+    {ok, NextClient} = client_socket(NextClientPort),
+    NextAssocId = connect_client(NextClient, ListenPort),
+    {NextPending, _NextInfo} = receive_pending(NextPeer),
+    {ok, Assoc} = esock:accept(Socket, NextPending, self()),
+    ok = esock:activate(Assoc, once),
+    ok = client_send(NextClient, NextAssocId, 82, <<"after-raising-options">>),
+    ?assertMatch({ok, {data, _, <<"after-raising-options">>}}, receive_data(Assoc)),
+    close_all([Assoc], [Client, NextClient, Server], Socket).
+
+%% An option value that OTP 29 raises on instead of rejecting.
+raising_option(gen_sctp) ->
+    {sctp_default_send_param, #sctp_sndrcvinfo{flags = malformed}};
+raising_option(socket) ->
+    {sctp_default_send_param, #sctp_sndrcvinfo{ppid = malformed}}.
 
 registry_rejects_unexpected_call() ->
     Registry = whereis(esock_registry),
@@ -1396,7 +1575,121 @@ invalid_socket_options() ->
             [Socket, #{remote_addrs => [?LOOPBACK], remote_port => 0}]
         )
     ),
+    lists:foreach(
+        fun(Unspecified) ->
+            ?assertEqual(
+                {error, {invalid_address, Unspecified}},
+                invalid_esock_call(
+                    register_peer,
+                    [Socket, #{remote_addrs => [Unspecified], remote_port => 2905}]
+                )
+            ),
+            ?assertEqual(
+                {error, {invalid_address, Unspecified}},
+                invalid_esock_call(
+                    connect,
+                    [Socket, #{remote_addrs => [?LOOPBACK, Unspecified], remote_port => 2905}]
+                )
+            )
+        end,
+        [any, {0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}]
+    ),
     ok = esock:release(Socket).
+
+%% Options for an outgoing association are applied to the shared socket,
+%% so one lease must not be able to change the settings esock relies on to
+%% route the associations of every other lease.
+reserved_connect_options(Backend) ->
+    ListenPort = free_port(),
+    OpenOptions = #{backend => Backend, local_addrs => [?LOOPBACK], local_port => ListenPort},
+    {ok, Socket} = esock:open(OpenOptions),
+    {ok, OtherLease} = esock:open(OpenOptions),
+    {ok, Peer} = esock:register_peer(OtherLease, #{remote_addrs => [?LOOPBACK]}),
+    {ok, Server} = server_socket(0),
+    {ok, ServerPort} = inet:port(Server),
+    Options = #{remote_addrs => [?LOOPBACK], remote_port => ServerPort},
+    lists:foreach(
+        fun(Reserved) ->
+            ?assertMatch(
+                {error, {invalid_connect_options, _}},
+                esock:connect(Socket, Options#{connect_options => [Reserved]})
+            )
+        end,
+        [
+            {active, false},
+            binary,
+            list,
+            {mode, list},
+            {ip, ?LOOPBACK},
+            {ifaddr, ?LOOPBACK},
+            {port, 0},
+            {type, stream},
+            {sctp_events, #sctp_event_subscribe{association_event = false}}
+        ]
+    ),
+    {ok, ConnectRef} = esock:connect(Socket, Options#{
+        connect_options => [{sctp_initmsg, #sctp_initmsg{num_ostreams = 3}}]
+    }),
+    Outgoing = receive_connected(ConnectRef),
+    {ok, {_, ListenPort, _, #sctp_assoc_change{state = comm_up}}} = sctp_recv(Server, ?TIMEOUT),
+    {ok, Client} = client_socket(0),
+    AssocId = connect_client(Client, ListenPort),
+    {Pending, _PeerInfo} = receive_pending(Peer),
+    {ok, Incoming} = esock:accept(OtherLease, Pending, self()),
+    ok = esock:activate(Incoming, once),
+    ok = client_send(Client, AssocId, 80, <<"listener-still-active">>),
+    ?assertMatch({ok, {data, _, <<"listener-still-active">>}}, receive_data(Incoming)),
+    close_all([Outgoing, Incoming], [Client, Server], Socket),
+    ok = esock:release(OtherLease).
+
+%% esock decodes an association's messages by the payload mode and event
+%% subscriptions it set up. Its owner chooses when data arrives, but cannot
+%% change those, either at handoff or afterwards.
+reserved_association_options(Backend) ->
+    ListenPort = free_port(),
+    ClientPort = free_port(),
+    {ok, Socket} = esock:open(#{
+        backend => Backend,
+        local_addrs => [?LOOPBACK],
+        local_port => ListenPort
+    }),
+    {ok, Peer} = esock:register_peer(Socket, #{
+        remote_addrs => [?LOOPBACK],
+        remote_port => ClientPort
+    }),
+    {ok, Client} = client_socket(ClientPort),
+    AssocId = connect_client(Client, ListenPort),
+    {Pending, _Info} = receive_pending(Peer),
+    Reserved = [
+        binary,
+        list,
+        {mode, list},
+        {port, 0},
+        {sctp_events, #sctp_event_subscribe{data_io_event = false}}
+    ],
+    lists:foreach(
+        fun(Option) ->
+            ?assertMatch(
+                {error, {invalid_accept_options, _}},
+                esock:accept(Socket, Pending, self(), [Option])
+            )
+        end,
+        [{active, once} | Reserved]
+    ),
+    {ok, Assoc} = esock:accept(Socket, Pending, self()),
+    lists:foreach(
+        fun(Option) ->
+            ?assertEqual(
+                {error, {invalid_socket_options, [{active, once}, Option]}},
+                esock:setopts(Assoc, [{active, once}, Option])
+            )
+        end,
+        Reserved
+    ),
+    ok = esock:setopts(Assoc, [{active, once}]),
+    ok = client_send(Client, AssocId, 81, <<"decoded-as-data">>),
+    ?assertMatch({ok, {data, #{ppid := 81}, <<"decoded-as-data">>}}, receive_data(Assoc)),
+    close_all([Assoc], [Client], Socket).
 
 client_socket(Port) ->
     gen_sctp:open([binary, {active, false}, {ip, ?LOOPBACK}, {port, Port}]).
@@ -1580,6 +1873,14 @@ free_port() ->
     {ok, Port} = inet:port(Socket),
     ok = gen_sctp:close(Socket),
     Port.
+
+%% A call's result, or the exception it raised, as a value to assert on.
+outcome(Fun) ->
+    try
+        Fun()
+    catch
+        Class:Reason -> {raised, Class, Reason}
+    end.
 
 wait_until(Predicate) ->
     wait_until(Predicate, 300).

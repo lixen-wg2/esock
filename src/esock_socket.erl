@@ -11,6 +11,7 @@
 -export([
     start_link/1,
     normalize_config/1,
+    valid_socket_options/1,
     acquire/3,
     release/2,
     stop/1,
@@ -37,7 +38,6 @@
     normalize_address/1,
     normalize_addresses/1,
     same_family/1,
-    valid_socket_options/1,
     normalize_peer/3,
     normalize_connect/4,
     compatible/2,
@@ -513,14 +513,13 @@ terminate(_Reason, State) ->
     end,
     ok.
 
+%% A socket that stops during a call has stopped serving its leases,
+%% whatever the reason it stopped for.
 call(Pid, Request) ->
     try gen_server:call(Pid, Request, infinity) of
         Reply -> Reply
     catch
-        exit:{noproc, _} -> {error, socket_stopping};
-        exit:{normal, _} -> {error, socket_stopping};
-        exit:{shutdown, _} -> {error, socket_stopping};
-        exit:{{shutdown, _}, _} -> {error, socket_stopping}
+        exit:{_Reason, {gen_server, call, _}} -> {error, socket_stopping}
     end.
 
 normalize_local_config(
@@ -533,12 +532,12 @@ normalize_local_config(
     StartListening,
     RejectUnmatched
 ) when
-    is_list(LocalAddrs0),
+    ?IS_PROPER_LIST(LocalAddrs0),
     LocalAddrs0 =/= [],
     is_integer(LocalPort),
     0 =< LocalPort,
     LocalPort =< 65535,
-    is_list(SocketOptions),
+    ?IS_PROPER_LIST(SocketOptions),
     (Backend =:= gen_sctp orelse Backend =:= socket),
     is_boolean(StartListening),
     is_boolean(RejectUnmatched),
@@ -582,6 +581,19 @@ normalize_addresses(Addrs) ->
     catch
         throw:{invalid_address, _} = Error -> {error, Error}
     end.
+
+%% A remote address names the peer itself. The unspecified address names
+%% no peer: a registration holding it can never match an association.
+normalize_remote_addresses(Addrs) ->
+    case lists:search(fun unspecified_address/1, Addrs) of
+        {value, Address} -> {error, {invalid_address, Address}};
+        false -> normalize_addresses(Addrs)
+    end.
+
+unspecified_address(any) -> true;
+unspecified_address({0, 0, 0, 0}) -> true;
+unspecified_address({0, 0, 0, 0, 0, 0, 0, 0}) -> true;
+unspecified_address(_Address) -> false.
 
 normalize_address(loopback) ->
     {127, 0, 0, 1};
@@ -797,12 +809,12 @@ normalize_peer(any, RemotePort, Acceptor) when
     {ok, any};
 normalize_peer(RemoteAddrs0, RemotePort, Acceptor) when
     is_pid(Acceptor),
-    is_list(RemoteAddrs0),
+    ?IS_PROPER_LIST(RemoteAddrs0),
     RemoteAddrs0 =/= [],
     ((is_integer(RemotePort) andalso 0 < RemotePort andalso RemotePort =< 65535) orelse
         RemotePort =:= any)
 ->
-    normalize_addresses(RemoteAddrs0);
+    normalize_remote_addresses(RemoteAddrs0);
 normalize_peer(RemoteAddrs, RemotePort, Acceptor) ->
     {error,
         {invalid_peer_options, #{
@@ -950,16 +962,22 @@ start_connect(_Lease, Options, _Caller, State) ->
     {reply, {error, {invalid_connect_options, Options}}, State}.
 
 normalize_connect(RemoteAddrs0, RemotePort, Owner, ConnectOptions) when
-    is_list(RemoteAddrs0),
+    ?IS_PROPER_LIST(RemoteAddrs0),
     RemoteAddrs0 =/= [],
     is_pid(Owner),
     is_integer(RemotePort),
     0 < RemotePort,
     RemotePort =< 65535,
-    is_list(ConnectOptions)
+    ?IS_PROPER_LIST(ConnectOptions)
 ->
-    normalize_addresses(RemoteAddrs0);
+    case valid_socket_options(ConnectOptions) of
+        true -> normalize_remote_addresses(RemoteAddrs0);
+        false -> invalid_connect_options(RemoteAddrs0, RemotePort, Owner, ConnectOptions)
+    end;
 normalize_connect(RemoteAddrs, RemotePort, Owner, ConnectOptions) ->
+    invalid_connect_options(RemoteAddrs, RemotePort, Owner, ConnectOptions).
+
+invalid_connect_options(RemoteAddrs, RemotePort, Owner, ConnectOptions) ->
     {error,
         {invalid_connect_options, #{
             remote_addrs => RemoteAddrs,
@@ -985,7 +1003,11 @@ conflicting_connect(RemoteAddrs, RemotePort, Connects) ->
 connect_next(#connect{remaining = []} = Connect, _State) ->
     {error, {connect, lists:reverse(Connect#connect.errors)}};
 connect_next(#connect{remaining = [Address | Rest]} = Connect0, State) ->
-    case connect_init(State, Address, Connect0#connect.remote_port, Connect0#connect.options) of
+    case
+        contain(fun() ->
+            connect_init(State, Address, Connect0#connect.remote_port, Connect0#connect.options)
+        end)
+    of
         {ok, AssocId} ->
             {ok, Connect0#connect{
                 assoc_id = AssocId,
@@ -1083,9 +1105,9 @@ accept_pending(Lease, Caller, PendingRef, Owner, Options, State0) ->
             maybe_demonitor(Pending#pending.monitor),
             Socket = Pending#pending.socket,
             case
-                prepare_handoff(
-                    Socket, Pending#pending.assoc_id, Owner, Options
-                )
+                contain(fun() ->
+                    prepare_handoff(Socket, Pending#pending.assoc_id, Owner, Options)
+                end)
             of
                 ok ->
                     Assoc = make_assoc(
@@ -1100,6 +1122,16 @@ accept_pending(Lease, Caller, PendingRef, Owner, Options, State0) ->
             end;
         error ->
             {reply, {error, not_found}, State0}
+    end.
+
+%% Caller supplied options reach OTP calls that raise on some malformed
+%% values instead of returning an error. The socket process is shared, so
+%% such an exception is returned to the caller as an error.
+contain(Fun) ->
+    try
+        Fun()
+    catch
+        error:Reason -> {error, Reason}
     end.
 
 -spec prepare_handoff
