@@ -57,6 +57,11 @@ backends. If SCTP then reports that it has abandoned the message, or that the
 association was lost or restarted, the held pieces are discarded instead of
 being joined to the next message.
 
+A message held in pieces is limited to 16 MiB. Exceeding that limit drops the
+held pieces, stops active delivery and reports
+`{socket_error, AssocId, {message_too_large, 16777216}}`. Close the association
+after this error.
+
 ## Basic use
 
 Start the application and acquire a listening socket:
