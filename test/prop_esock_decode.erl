@@ -27,6 +27,7 @@ association owners call on their own data path.
     prop_a_split_message_is_joined_back_together/0,
     prop_notifications_are_never_buffered/0,
     prop_an_abandoned_message_is_discarded/0,
+    prop_a_split_message_over_the_limit_is_refused/0,
     prop_received_data_keeps_its_payload_and_metadata/0,
     prop_missing_control_data_falls_back_to_the_association/0,
     prop_socket_names_require_one_local_port/0,
@@ -267,6 +268,38 @@ prop_an_abandoned_message_is_discarded() ->
                 io:format("after ~p the next message was wrong~n", [Notification]),
                 equals(Expected, iolist_to_binary(maps:get(iov, Joined)))
             )
+        end
+    ).
+
+-doc """
+A message held in pieces is joined up to 16 MiB and refused beyond it.
+
+Every held piece stays in memory until the record ends, so a peer that
+never ends one would otherwise grow the buffer without bound. Crossing
+the limit drops what was held, and the next message starts clean.
+""".
+prop_a_split_message_over_the_limit_is_refused() ->
+    Limit = 16 * 1024 * 1024,
+    AtLimit = binary:copy(<<0>>, Limit),
+    ?FORALL(
+        {Cut, Extra, Next},
+        {range(0, Limit), non_empty(binary()), binary()},
+        begin
+            Socket = make_ref(),
+            <<Head:Cut/binary, Tail/binary>> = AtLimit,
+            [First, Second] = split_message([Head, Tail]),
+            partial = esock_socket_api:reassemble(Socket, First),
+            {ok, Joined} = esock_socket_api:reassemble(Socket, Second),
+            [Start, Over] = split_message([AtLimit, Extra]),
+            partial = esock_socket_api:reassemble(Socket, Start),
+            Refused = esock_socket_api:reassemble(Socket, Over),
+            [Complete] = split_message([Next]),
+            {ok, After} = esock_socket_api:reassemble(Socket, Complete),
+            conjunction([
+                {joined_at_the_limit, equals(Limit, iolist_size(maps:get(iov, Joined)))},
+                {refused_over_the_limit, equals({error, {message_too_large, Limit}}, Refused)},
+                {next_message_starts_clean, equals(Next, iolist_to_binary(maps:get(iov, After)))}
+            ])
         end
     ).
 
