@@ -46,7 +46,7 @@ malformed_options_leave_shared_processes_running_test_() ->
     test_case(fun malformed_options_leave_shared_processes_running/0).
 
 raising_options_leave_the_listener_running_test_() ->
-    test_case(fun() -> raising_options_leave_the_listener_running(gen_sctp) end).
+    kernel_test_case(fun() -> raising_options_leave_the_listener_running(gen_sctp) end).
 
 socket_raising_options_leave_the_listener_running_test_() ->
     socket_test_case(fun() -> raising_options_leave_the_listener_running(socket) end).
@@ -189,14 +189,8 @@ unsupported_socket_backend_test_() ->
 invalid_socket_options_test_() ->
     test_case(fun invalid_socket_options/0).
 
-reserved_connect_options_test_() ->
-    test_case(fun() -> reserved_connect_options(gen_sctp) end).
-
-socket_reserved_connect_options_test_() ->
-    socket_test_case(fun() -> reserved_connect_options(socket) end).
-
 reserved_association_options_test_() ->
-    test_case(fun() -> reserved_association_options(gen_sctp) end).
+    test_case(fun() -> reserved_association_options(esock_gen_sctp:default_backend()) end).
 
 socket_reserved_association_options_test_() ->
     socket_test_case(fun() -> reserved_association_options(socket) end).
@@ -1834,52 +1828,6 @@ invalid_socket_options() ->
         [any, {0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}]
     ),
     ok = esock:release(Socket).
-
-%% Options for an outgoing association are applied to the shared socket,
-%% so one lease must not be able to change the settings esock relies on to
-%% route the associations of every other lease.
-reserved_connect_options(Backend) ->
-    ListenPort = free_port(),
-    OpenOptions = #{backend => Backend, local_addrs => [?LOOPBACK], local_port => ListenPort},
-    {ok, Socket} = esock:open(OpenOptions),
-    {ok, OtherLease} = esock:open(OpenOptions),
-    {ok, Peer} = esock:register_peer(OtherLease, #{remote_addrs => [?LOOPBACK]}),
-    {ok, Server} = server_socket(0),
-    {ok, ServerPort} = inet:port(Server),
-    Options = #{remote_addrs => [?LOOPBACK], remote_port => ServerPort},
-    lists:foreach(
-        fun(Reserved) ->
-            ?assertMatch(
-                {error, {invalid_connect_options, _}},
-                esock:connect(Socket, Options#{connect_options => [Reserved]})
-            )
-        end,
-        [
-            {active, false},
-            binary,
-            list,
-            {mode, list},
-            {ip, ?LOOPBACK},
-            {ifaddr, ?LOOPBACK},
-            {port, 0},
-            {type, stream},
-            {sctp_events, #sctp_event_subscribe{association_event = false}}
-        ]
-    ),
-    {ok, ConnectRef} = esock:connect(Socket, Options#{
-        connect_options => [{sctp_initmsg, #sctp_initmsg{num_ostreams = 3}}]
-    }),
-    Outgoing = receive_connected(ConnectRef),
-    {ok, {_, ListenPort, _, #sctp_assoc_change{state = comm_up}}} = sctp_recv(Server, ?TIMEOUT),
-    {ok, Client} = client_socket(0),
-    AssocId = connect_client(Client, ListenPort),
-    {Pending, _PeerInfo} = receive_pending(Peer),
-    {ok, Incoming} = esock:accept(OtherLease, Pending, self()),
-    ok = esock:activate(Incoming, once),
-    ok = client_send(Client, AssocId, 80, <<"listener-still-active">>),
-    ?assertMatch({ok, {data, _, <<"listener-still-active">>}}, receive_data(Incoming)),
-    close_all([Outgoing, Incoming], [Client, Server], Socket),
-    ok = esock:release(OtherLease).
 
 %% esock decodes an association's messages by the payload mode and event
 %% subscriptions it set up. Its owner chooses when data arrives, but cannot

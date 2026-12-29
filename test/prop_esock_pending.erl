@@ -329,7 +329,7 @@ association_ends(Client, Timeout) ->
 
 association_ends_by(Client, Deadline) ->
     Remaining = max(0, Deadline - erlang:monotonic_time(millisecond)),
-    case gen_sctp:recv(Client, Remaining) of
+    case esock_gen_sctp:recv(Client, Remaining) of
         {error, timeout} -> false;
         Received -> ends_association(Received) orelse association_ends_by(Client, Deadline)
     end.
