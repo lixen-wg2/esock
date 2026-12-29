@@ -21,6 +21,9 @@ interacting_socket_options_keep_their_order_test_() ->
 lease_owner_cleanup_test_() ->
     test_case(fun lease_owner_cleanup/0).
 
+stop_linger_test_() ->
+    test_case(fun stop_linger/0).
+
 dead_listener_port_stops_socket_test_() ->
     kernel_test_case(fun dead_listener_port_stops_socket/0).
 
@@ -201,6 +204,42 @@ unleased_socket_releases_its_port_test_() ->
 port_in_use_test_() ->
     test_case(fun port_in_use/0).
 
+tcp_fixed_peer_routing_test_() ->
+    test_case(fun tcp_fixed_peer_routing/0).
+
+tcp_late_peer_registration_test_() ->
+    test_case(fun tcp_late_peer_registration/0).
+
+tcp_explicit_listener_test_() ->
+    test_case(fun tcp_explicit_listener/0).
+
+tcp_reject_unmatched_connection_test_() ->
+    test_case(fun tcp_reject_unmatched_connection/0).
+
+tcp_pending_connection_limits_test_() ->
+    test_case(fun tcp_pending_connection_limits/0).
+
+tcp_outgoing_connection_test_() ->
+    test_case(fun tcp_outgoing_connection/0).
+
+tcp_multiple_outgoing_connections_test_() ->
+    test_case(fun tcp_multiple_outgoing_connections/0).
+
+tcp_outgoing_address_failover_test_() ->
+    test_case(fun tcp_outgoing_address_failover/0).
+
+tcp_canceled_connect_can_retry_test_() ->
+    test_case(fun tcp_canceled_connect_can_retry/0).
+
+tcp_lease_owner_cleanup_test_() ->
+    test_case(fun tcp_lease_owner_cleanup/0).
+
+tcp_dead_acceptor_stops_socket_test_() ->
+    test_case(fun tcp_dead_acceptor_stops_socket/0).
+
+tcp_port_in_use_test_() ->
+    test_case(fun tcp_port_in_use/0).
+
 test_case(Test) ->
     {setup, fun setup/0, fun teardown/1, fun(_State) -> Test end}.
 
@@ -303,6 +342,15 @@ socket_configuration_conflict() ->
             reject_unmatched => true
         })
     ),
+    ?assertMatch(
+        {error, {socket_option_conflict, #{stop_linger := 1000}, #{stop_linger := 0}}},
+        esock:open(#{
+            local_addrs => [?LOOPBACK],
+            local_port => Port,
+            pending_timeout => 100,
+            stop_linger => 0
+        })
+    ),
     ok = esock:release(Socket).
 
 %% recbuf also raises the gen_sctp driver buffer, so the order buffer and
@@ -353,6 +401,25 @@ lease_owner_cleanup() ->
         error(owner_stop_timeout)
     end,
     ok = wait_until(fun() -> not is_process_alive(SocketPid) end).
+
+%% A socket whose last lease is released stays open for its stop_linger, so
+%% a lease taken in that time gets the same socket. Without a linger, the
+%% port can be opened again at once, with other options too.
+stop_linger() ->
+    Port = free_port(),
+    Options = #{local_addrs => [?LOOPBACK], local_port => Port, stop_linger => 200},
+    {ok, Socket} = esock:open(Options),
+    SocketPid = esock:socket_id(Socket),
+    ok = esock:release(Socket),
+    {ok, Again} = esock:open(Options),
+    ?assertEqual(SocketPid, esock:socket_id(Again)),
+    ok = esock:release(Again),
+    ok = wait_until(fun() -> not is_process_alive(SocketPid) end),
+    {ok, Immediate} = esock:open(Options#{stop_linger => 0}),
+    ok = esock:release(Immediate),
+    {ok, Other} = esock:open(Options#{stop_linger => 0, pending_timeout => 100}),
+    ?assertNotEqual(esock:socket_id(Immediate), esock:socket_id(Other)),
+    ok = esock:release(Other).
 
 dead_listener_port_stops_socket() ->
     Port = free_port(),
@@ -1788,6 +1855,27 @@ invalid_socket_options() ->
         {error, {invalid_socket_options, #{start_listening := true, reject_unmatched := invalid}}},
         invalid_esock_call(open, [#{reject_unmatched => invalid}])
     ),
+    ?assertMatch(
+        {error, {invalid_socket_options, #{stop_linger := -1}}},
+        invalid_esock_call(open, [#{stop_linger => -1}])
+    ),
+    ?assertMatch(
+        {error, {invalid_socket_options, #{protocol := tcp, backend := gen_sctp}}},
+        invalid_esock_call(open, [#{protocol => tcp, backend => gen_sctp}])
+    ),
+    ?assertMatch(
+        {error, {invalid_socket_options, #{protocol := sctp, backend := gen_tcp}}},
+        invalid_esock_call(open, [#{backend => gen_tcp}])
+    ),
+    ?assertMatch(
+        {error, {invalid_socket_options, #{protocol := udp}}},
+        invalid_esock_call(open, [#{protocol => udp}])
+    ),
+    ?assertMatch(
+        {error,
+            {invalid_socket_options, #{protocol := tcp, local_addrs := [{0, 0, 0, 0}, ?LOOPBACK]}}},
+        invalid_esock_call(open, [#{protocol => tcp, local_addrs => [any, loopback]}])
+    ),
     {ok, Socket} = esock:open(#{local_addrs => [?LOOPBACK], local_port => free_port()}),
     ?assertMatch(
         {error, {invalid_peer_options, _}},
@@ -1877,6 +1965,362 @@ reserved_association_options(Backend) ->
     ok = client_send(Client, AssocId, 81, <<"decoded-as-data">>),
     ?assertMatch({ok, {data, #{ppid := 81}, <<"decoded-as-data">>}}, receive_data(Assoc)),
     close_all([Assoc], [Client], Socket).
+
+%% Two leases share one TCP socket, and each connection reaches the lease
+%% that registered its peer, as an SCTP association does.
+tcp_fixed_peer_routing() ->
+    ListenPort = free_tcp_port(),
+    ClientPort1 = free_tcp_port(),
+    ClientPort2 = free_tcp_port(),
+    {ok, Socket1} = esock:open(tcp_options(ListenPort)),
+    {ok, Socket2} = esock:open(tcp_options(ListenPort)),
+    ?assertEqual(esock:socket_id(Socket1), esock:socket_id(Socket2)),
+    ?assertEqual({ok, {[?LOOPBACK], ListenPort}}, esock:socknames(Socket1)),
+    {ok, Peer1} = esock:register_peer(Socket1, #{
+        remote_addrs => [?LOOPBACK],
+        remote_port => ClientPort1
+    }),
+    {ok, Peer2} = esock:register_peer(Socket2, #{
+        remote_addrs => [?LOOPBACK],
+        remote_port => ClientPort2
+    }),
+    Client2 = tcp_client(ClientPort2, ListenPort),
+    Client1 = tcp_client(ClientPort1, ListenPort),
+    {Pending1, Info1} = receive_pending(Peer1),
+    {Pending2, Info2} = receive_pending(Peer2),
+    ?assertEqual(
+        #{
+            local_addrs => [?LOOPBACK],
+            local_port => ListenPort,
+            remote_addrs => [?LOOPBACK],
+            remote_port => ClientPort1
+        },
+        Info1
+    ),
+    ?assertEqual(ClientPort2, maps:get(remote_port, Info2)),
+    ?assertMatch(
+        {error, {invalid_accept_options, _}}, esock:accept(Socket1, Pending1, self(), [list])
+    ),
+    {ok, Conn1} = esock:accept(Socket1, Pending1, self()),
+    {ok, Conn2} = esock:accept(Socket2, Pending2, self()),
+    ConnInfo = esock:association_info(Conn1),
+    ?assertMatch(#{backend := gen_tcp, remote_port := ClientPort1}, ConnInfo),
+    ?assertNot(maps:is_key(assoc_id, ConnInfo)),
+    ?assertEqual({error, {invalid_socket_options, [list]}}, esock:setopts(Conn1, [list])),
+    ok = esock:activate(Conn1, once),
+    ok = esock:activate(Conn2, once),
+    ok = gen_tcp:send(Client1, <<"from-one">>),
+    ok = gen_tcp:send(Client2, <<"from-two">>),
+    ?assertEqual(
+        {ok, {data, #{remote_addr => ?LOOPBACK, remote_port => ClientPort1}, <<"from-one">>}},
+        receive_data(Conn1)
+    ),
+    ?assertMatch({ok, {data, _, <<"from-two">>}}, receive_data(Conn2)),
+    ok = esock:send(Conn1, <<"to-one">>),
+    ?assertEqual({ok, <<"to-one">>}, gen_tcp:recv(Client1, 6, ?TIMEOUT)),
+    ?assertEqual({error, enotsup}, esock:send(Conn1, #{ppid => 46}, <<"metadata">>)),
+    ?assertEqual({error, enotsup}, esock:send(Conn1, 0, 46, [], <<"metadata">>)),
+    ok = esock:activate(Conn2, once),
+    ok = gen_tcp:close(Client2),
+    ?assertEqual({ok, {event, closed}}, receive_data(Conn2)),
+    ok = esock:close(Conn1),
+    ?assertEqual({error, closed}, gen_tcp:recv(Client1, 0, ?TIMEOUT)),
+    ok = gen_tcp:close(Client1),
+    ok = esock:close(Conn2),
+    ok = esock:release(Socket1),
+    ok = esock:release(Socket2).
+
+%% A connection waits in the backlog until a registration collects it, and
+%% nothing is read from it before its owner takes it, so what the peer
+%% sent meanwhile reaches the owner.
+tcp_late_peer_registration() ->
+    ListenPort = free_tcp_port(),
+    ClientPort = free_tcp_port(),
+    {ok, Socket} = esock:open(tcp_options(ListenPort)),
+    Client = tcp_client(ClientPort, ListenPort),
+    ok = gen_tcp:send(Client, <<"early">>),
+    ok = wait_for_backlog(Socket, 1),
+    {ok, Peer} = esock:register_peer(Socket, #{
+        remote_addrs => [?LOOPBACK],
+        remote_port => ClientPort
+    }),
+    {Pending, _Info} = receive_pending(Peer),
+    {ok, Conn} = esock:accept(Socket, Pending, self()),
+    ok = esock:activate(Conn, once),
+    ?assertMatch({ok, {data, _, <<"early">>}}, receive_data(Conn)),
+    ok = esock:close(Conn),
+    ok = gen_tcp:close(Client),
+    ok = esock:release(Socket).
+
+%% A TCP socket opens its listening sockets when a lease first listens, so
+%% until then it refuses connections and only makes outgoing ones, from its
+%% port. Starting to listen on that port leaves those connections up. Once
+%% it listens it keeps its port: while no lease listens, each new
+%% connection is reset at once, and a connection already handed over stays
+%% up.
+tcp_explicit_listener() ->
+    {ok, Server} = gen_tcp:listen(0, [binary, {active, false}, {ip, ?LOOPBACK}]),
+    {ok, ServerPort} = inet:port(Server),
+    ListenPort = free_tcp_port(),
+    ClientPort = free_tcp_port(),
+    {ok, Socket} = esock:open((tcp_options(ListenPort))#{start_listening => false}),
+    ?assertEqual({error, econnrefused}, gen_tcp:connect(?LOOPBACK, ListenPort, [])),
+    {ok, ConnectRef} = esock:connect(Socket, #{
+        remote_addrs => [?LOOPBACK],
+        remote_port => ServerPort
+    }),
+    Outgoing = receive_connected(ConnectRef),
+    ?assertMatch(#{local_port := ListenPort}, esock:association_info(Outgoing)),
+    {ok, Peer} = esock:register_peer(Socket, #{
+        remote_addrs => [?LOOPBACK],
+        remote_port => ClientPort
+    }),
+    ok = esock:listen(Socket, true),
+    Client = tcp_client(ClientPort, ListenPort),
+    {Pending, _Info} = receive_pending(Peer),
+    {ok, Conn} = esock:accept(Socket, Pending, self()),
+    ok = esock:listen(Socket, false),
+    assert_reset(tcp_client(ListenPort)),
+    ok = gen_tcp:send(Client, <<"still-open">>),
+    ok = esock:activate(Conn, once),
+    ?assertMatch({ok, {data, _, <<"still-open">>}}, receive_data(Conn)),
+    ok = esock:send(Outgoing, <<"outgoing">>),
+    {ok, Accepted} = gen_tcp:accept(Server, ?TIMEOUT),
+    ?assertEqual({ok, <<"outgoing">>}, gen_tcp:recv(Accepted, 8, ?TIMEOUT)),
+    ok = esock:close(Outgoing),
+    ok = esock:close(Conn),
+    ok = gen_tcp:close(Accepted),
+    ok = gen_tcp:close(Client),
+    ok = gen_tcp:close(Server),
+    ok = esock:release(Socket),
+    {ok, Ephemeral} = esock:open((tcp_options(0))#{start_listening => false}),
+    ?assertEqual({ok, {[?LOOPBACK], 0}}, esock:socknames(Ephemeral)),
+    ok = esock:listen(Ephemeral, true),
+    {ok, {[?LOOPBACK], EphemeralPort}} = esock:socknames(Ephemeral),
+    ?assert(EphemeralPort > 0),
+    ok = esock:release(Ephemeral).
+
+tcp_reject_unmatched_connection() ->
+    ListenPort = free_tcp_port(),
+    ClientPort = free_tcp_port(),
+    {ok, Socket} = esock:open((tcp_options(ListenPort))#{reject_unmatched => true}),
+    assert_reset(tcp_client(ClientPort, ListenPort)),
+    {ok, Peer} = esock:register_peer(Socket, #{
+        remote_addrs => [?LOOPBACK],
+        remote_port => ClientPort
+    }),
+    receive
+        {esock, Peer, {association, _Socket, _Pending, _Info}} ->
+            error(unmatched_connection_was_retained)
+    after 100 -> ok
+    end,
+    ok = esock:release(Socket).
+
+%% Unmatched connections are held as unmatched associations are: one above
+%% max_pending is reset at once, and one that no registration collects is
+%% reset when pending_timeout runs out.
+tcp_pending_connection_limits() ->
+    ListenPort = free_tcp_port(),
+    {ok, Socket} = esock:open((tcp_options(ListenPort))#{
+        pending_timeout => 500,
+        max_pending => 1
+    }),
+    SocketPid = esock:socket_id(Socket),
+    Client = tcp_client(ListenPort),
+    ok = wait_for_backlog(Socket, 1),
+    assert_reset(tcp_client(ListenPort)),
+    ?assertEqual(1, esock_socket:test_unmatched(SocketPid)),
+    assert_reset(Client),
+    ?assertEqual(0, esock_socket:test_unmatched(SocketPid)),
+    ok = esock:release(Socket).
+
+%% An outgoing connection is handed to its owner. It is made from the
+%% socket's address and port, here the port the socket listens on, as an
+%% SCTP association is.
+tcp_outgoing_connection() ->
+    {ok, Server} = gen_tcp:listen(0, [binary, {active, false}, {ip, ?LOOPBACK}]),
+    {ok, ServerPort} = inet:port(Server),
+    LocalPort = free_tcp_port(),
+    {ok, Socket} = esock:open(tcp_options(LocalPort)),
+    {ok, ConnectRef} = esock:connect(Socket, #{
+        remote_addrs => [?LOOPBACK],
+        remote_port => ServerPort
+    }),
+    {ok, Accepted} = gen_tcp:accept(Server, ?TIMEOUT),
+    Conn = receive_connected(ConnectRef),
+    ?assertMatch(
+        #{
+            backend := gen_tcp,
+            local_addrs := [?LOOPBACK],
+            local_port := LocalPort,
+            remote_addrs := [?LOOPBACK],
+            remote_port := ServerPort
+        },
+        esock:association_info(Conn)
+    ),
+    ?assertEqual({ok, {?LOOPBACK, LocalPort}}, inet:peername(Accepted)),
+    ok = esock:activate(Conn, once),
+    ok = gen_tcp:send(Accepted, <<"server-data">>),
+    ?assertMatch({ok, {data, #{remote_port := ServerPort}, <<"server-data">>}}, receive_data(Conn)),
+    ok = esock:send(Conn, <<"client-data">>),
+    ?assertEqual({ok, <<"client-data">>}, gen_tcp:recv(Accepted, 11, ?TIMEOUT)),
+    ok = esock:close(Conn),
+    ?assertEqual({error, closed}, gen_tcp:recv(Accepted, 0, ?TIMEOUT)),
+    ok = gen_tcp:close(Accepted),
+    ok = gen_tcp:close(Server),
+    ok = esock:release(Socket).
+
+%% Connections to different peers share the socket's port, also when they
+%% are made at the same time.
+tcp_multiple_outgoing_connections() ->
+    {ok, Server1} = gen_tcp:listen(0, [binary, {active, false}, {ip, ?LOOPBACK}]),
+    {ok, Server2} = gen_tcp:listen(0, [binary, {active, false}, {ip, ?LOOPBACK}]),
+    {ok, ServerPort1} = inet:port(Server1),
+    {ok, ServerPort2} = inet:port(Server2),
+    LocalPort = free_tcp_port(),
+    {ok, Socket} = esock:open((tcp_options(LocalPort))#{start_listening => false}),
+    {ok, ConnectRef1} = esock:connect(Socket, #{
+        remote_addrs => [?LOOPBACK],
+        remote_port => ServerPort1
+    }),
+    {ok, ConnectRef2} = esock:connect(Socket, #{
+        remote_addrs => [?LOOPBACK],
+        remote_port => ServerPort2
+    }),
+    Conn1 = receive_connected(ConnectRef1),
+    Conn2 = receive_connected(ConnectRef2),
+    {ok, Accepted1} = gen_tcp:accept(Server1, ?TIMEOUT),
+    {ok, Accepted2} = gen_tcp:accept(Server2, ?TIMEOUT),
+    ?assertEqual({ok, {?LOOPBACK, LocalPort}}, inet:peername(Accepted1)),
+    ?assertEqual({ok, {?LOOPBACK, LocalPort}}, inet:peername(Accepted2)),
+    ok = esock:send(Conn2, <<"to-two">>),
+    ok = esock:send(Conn1, <<"to-one">>),
+    ?assertEqual({ok, <<"to-one">>}, gen_tcp:recv(Accepted1, 6, ?TIMEOUT)),
+    ?assertEqual({ok, <<"to-two">>}, gen_tcp:recv(Accepted2, 6, ?TIMEOUT)),
+    ok = esock:close(Conn1),
+    ok = esock:close(Conn2),
+    lists:foreach(fun gen_tcp:close/1, [Accepted1, Accepted2, Server1, Server2]),
+    ok = esock:release(Socket).
+
+%% A failed attempt moves on to the next remote address, and the owner is
+%% told why each attempt failed when none succeeds.
+tcp_outgoing_address_failover() ->
+    AlternateLoopback = {127, 0, 0, 2},
+    {ok, Server} = gen_tcp:listen(0, [binary, {active, false}, {ip, AlternateLoopback}]),
+    {ok, ServerPort} = inet:port(Server),
+    LocalPort = free_tcp_port(),
+    {ok, Socket} = esock:open(tcp_options(LocalPort)),
+    {ok, ConnectRef} = esock:connect(Socket, #{
+        remote_addrs => [?LOOPBACK, AlternateLoopback],
+        remote_port => ServerPort
+    }),
+    Conn = receive_connected(ConnectRef),
+    ?assertMatch(
+        #{local_port := LocalPort, remote_addrs := [AlternateLoopback]},
+        esock:association_info(Conn)
+    ),
+    ok = esock:close(Conn),
+    ok = gen_tcp:close(Server),
+    {ok, FailedRef} = esock:connect(Socket, #{
+        remote_addrs => [?LOOPBACK, AlternateLoopback],
+        remote_port => free_tcp_port()
+    }),
+    receive
+        {esock, FailedRef, {error, Reason}} ->
+            ?assertEqual(
+                {connect, [{?LOOPBACK, econnrefused}, {AlternateLoopback, econnrefused}]},
+                Reason
+            )
+    after ?TIMEOUT ->
+        error(connect_error_timeout)
+    end,
+    ok = esock:release(Socket).
+
+%% A connect cancelled while it is under way never reaches its owner, and
+%% a new attempt to the same peer can start at once from the same port.
+tcp_canceled_connect_can_retry() ->
+    {ok, Server} = gen_tcp:listen(0, [binary, {active, false}, {ip, ?LOOPBACK}]),
+    {ok, ServerPort} = inet:port(Server),
+    LocalPort = free_tcp_port(),
+    {ok, Socket} = esock:open(tcp_options(LocalPort)),
+    Options = #{remote_addrs => [?LOOPBACK], remote_port => ServerPort},
+    {ok, FirstRef} = esock:connect(Socket, Options),
+    case esock:cancel_connect(Socket, FirstRef) of
+        ok ->
+            receive
+                {esock, FirstRef, Result} -> error({canceled_connect_reported, Result})
+            after 100 -> ok
+            end;
+        {error, not_found} ->
+            %% The connection completed before the cancel. The next attempt
+            %% has its addresses and ports, so it is reset, not closed.
+            First = receive_connected(FirstRef),
+            ok = esock:setopts(First, [{linger, {true, 0}}]),
+            ok = esock:close(First)
+    end,
+    {ok, SecondRef} = esock:connect(Socket, Options),
+    Second = receive_connected(SecondRef),
+    ?assertMatch(#{local_port := LocalPort}, esock:association_info(Second)),
+    ok = esock:close(Second),
+    ok = gen_tcp:close(Server),
+    ok = esock:release(Socket).
+
+%% When the last lease goes, the socket resets the connections it still
+%% holds and closes its listening sockets, so the port is free again.
+tcp_lease_owner_cleanup() ->
+    Parent = self(),
+    Port = free_tcp_port(),
+    Owner = spawn(fun() ->
+        {ok, Socket} = esock:open(tcp_options(Port)),
+        Parent ! {owned_socket, Socket},
+        receive
+            stop -> ok
+        end
+    end),
+    Socket =
+        receive
+            {owned_socket, Value} -> Value
+        after ?TIMEOUT ->
+            error(owner_open_timeout)
+        end,
+    SocketPid = esock:socket_id(Socket),
+    Client = tcp_client(Port),
+    ok = wait_for_backlog(Socket, 1),
+    Owner ! stop,
+    ok = wait_until(fun() -> not is_process_alive(SocketPid) end),
+    assert_reset(Client),
+    {ok, Listening} = gen_tcp:listen(Port, [{ip, ?LOOPBACK}, {reuseaddr, true}]),
+    ok = gen_tcp:close(Listening).
+
+%% A listening socket that can no longer accept stops the shared socket, as
+%% a closed SCTP socket does, so that its users can open a new one.
+tcp_dead_acceptor_stops_socket() ->
+    Port = free_tcp_port(),
+    {ok, Socket} = esock:open(tcp_options(Port)),
+    SocketPid = esock:socket_id(Socket),
+    Supervisor = whereis(esock_socket_sup),
+    {links, Links} = process_info(SocketPid, links),
+    [Acceptor] = [Link || Link <- Links, is_pid(Link), Link =/= Supervisor],
+    Monitor = erlang:monitor(process, SocketPid),
+    exit(Acceptor, kill),
+    receive
+        {'DOWN', Monitor, process, SocketPid, {shutdown, {socket_closed, killed}}} -> ok
+    after ?TIMEOUT ->
+        error(socket_did_not_stop)
+    end,
+    {ok, Replacement} = esock:open(tcp_options(Port)),
+    ok = esock:release(Replacement).
+
+%% A socket that starts listening only later finds out then that its port
+%% is taken.
+tcp_port_in_use() ->
+    {ok, Taken} = gen_tcp:listen(0, [{ip, ?LOOPBACK}]),
+    {ok, Port} = inet:port(Taken),
+    ?assertEqual({error, {open, eaddrinuse}}, esock:open(tcp_options(Port))),
+    {ok, Socket} = esock:open((tcp_options(Port))#{start_listening => false}),
+    ?assertEqual({error, {listen, eaddrinuse}}, esock:listen(Socket, true)),
+    ok = esock:release(Socket),
+    ok = gen_tcp:close(Taken).
 
 client_socket(Port) ->
     esock_gen_sctp:open([binary, {active, false}, {ip, ?LOOPBACK}, {port, Port}]).
@@ -1976,6 +2420,15 @@ receive_decoded(Assoc, Decoder, socket, Socket) ->
             decode_or_receive(Assoc, Decoder, socket, Socket, Message)
     after ?TIMEOUT ->
         error(data_timeout)
+    end;
+receive_decoded(Assoc, Decoder, gen_tcp, Socket) ->
+    receive
+        {tcp, Socket, _Data} = Message ->
+            decode_or_receive(Assoc, Decoder, gen_tcp, Socket, Message);
+        {tcp_closed, Socket} = Message ->
+            decode_or_receive(Assoc, Decoder, gen_tcp, Socket, Message)
+    after ?TIMEOUT ->
+        error(data_timeout)
     end.
 
 decode_or_receive(Assoc, Decoder, Backend, Socket, Message) ->
@@ -2068,6 +2521,34 @@ outcome(Fun) ->
     catch
         Class:Reason -> {raised, Class, Reason}
     end.
+
+tcp_options(Port) ->
+    #{protocol => tcp, local_addrs => [?LOOPBACK], local_port => Port}.
+
+free_tcp_port() ->
+    {ok, Socket} = gen_tcp:listen(0, [{ip, ?LOOPBACK}]),
+    {ok, Port} = inet:port(Socket),
+    ok = gen_tcp:close(Socket),
+    Port.
+
+tcp_client(ListenPort) ->
+    tcp_client(0, ListenPort).
+
+%% A client that reports a reset as one, so that a test can tell a
+%% connection esock turned away from one it closed.
+tcp_client(ClientPort, ListenPort) ->
+    {ok, Client} = gen_tcp:connect(?LOOPBACK, ListenPort, [
+        binary,
+        {active, false},
+        {ip, ?LOOPBACK},
+        {port, ClientPort},
+        {show_econnreset, true}
+    ]),
+    Client.
+
+assert_reset(Client) ->
+    ?assertEqual({error, econnreset}, gen_tcp:recv(Client, 0, ?TIMEOUT)),
+    ok = gen_tcp:close(Client).
 
 wait_until(Predicate) ->
     wait_until(Predicate, 300).

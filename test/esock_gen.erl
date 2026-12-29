@@ -293,19 +293,36 @@ reserved_option() ->
 
 open_options() ->
     ?LET(
-        Entries,
+        {ProtocolEntries, Entries},
+        {
+            protocol_entries(),
+            [
+                {local_port, local_port()},
+                {socket_options, sctp_options()},
+                {pending_timeout, oneof([infinity, integer(1, 60000)])},
+                {max_pending, oneof([infinity, integer(1, 4096)])},
+                {start_listening, boolean()},
+                {reject_unmatched, boolean()},
+                {stop_linger, integer(0, 5000)}
+            ]
+        },
+        maps:from_list(ProtocolEntries ++ Entries)
+    ).
+
+%% SCTP with one of its backends, or TCP with an address set it can bind:
+%% TCP binds a listening socket per address, so a wildcard comes alone.
+protocol_entries() ->
+    oneof([
         [
             {local_addrs, non_empty(list(configured_address()))},
-            {local_port, local_port()},
-            {socket_options, sctp_options()},
-            {pending_timeout, oneof([infinity, integer(1, 60000)])},
-            {max_pending, oneof([infinity, integer(1, 4096)])},
-            {backend, backend()},
-            {start_listening, boolean()},
-            {reject_unmatched, boolean()}
+            {backend, backend()}
         ],
-        maps:from_list(Entries)
-    ).
+        [
+            {protocol, tcp},
+            {local_addrs, oneof([[any], non_empty(list(oneof([ipv4(), loopback])))])},
+            {backend, gen_tcp}
+        ]
+    ]).
 
 peer_options() ->
     ?LET(

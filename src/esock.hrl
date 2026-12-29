@@ -6,11 +6,12 @@
     lease :: reference()
 }).
 
-%% The gen_sctp backend covers kernel SCTP and SCTP emulated over TCP.
+%% The gen_sctp backend covers kernel SCTP and SCTP emulated over TCP. A
+%% gen_tcp connection has no association id and no streams.
 -record(esock_assoc_ref, {
-    backend = gen_sctp :: gen_sctp | socket,
-    socket :: esock_gen_sctp:socket() | socket:socket(),
-    assoc_id :: gen_sctp:assoc_id(),
+    backend = gen_sctp :: gen_sctp | socket | gen_tcp,
+    socket :: esock_gen_sctp:socket() | socket:socket() | gen_tcp:socket(),
+    assoc_id :: gen_sctp:assoc_id() | undefined,
     local_addrs = [] :: [inet:ip_address()],
     local_port :: inet:port_number(),
     remote_addrs = [] :: [inet:ip_address()],
@@ -21,5 +22,8 @@
 
 %% Refining both fields preserves the backend/socket relationship.
 -type esock_assoc() ::
-    #esock_assoc_ref{backend :: gen_sctp, socket :: esock_gen_sctp:socket()}
-    | #esock_assoc_ref{backend :: socket, socket :: socket:socket(), assoc_id :: integer()}.
+    #esock_assoc_ref{
+        backend :: gen_sctp, socket :: esock_gen_sctp:socket(), assoc_id :: gen_sctp:assoc_id()
+    }
+    | #esock_assoc_ref{backend :: socket, socket :: socket:socket(), assoc_id :: integer()}
+    | #esock_assoc_ref{backend :: gen_tcp, socket :: gen_tcp:socket(), assoc_id :: undefined}.

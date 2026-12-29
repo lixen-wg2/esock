@@ -62,7 +62,11 @@
 
 -define(DEFAULT_PENDING_TIMEOUT, 10000).
 -define(DEFAULT_MAX_PENDING, 1024).
--define(STOP_LINGER, 1000).
+-define(DEFAULT_STOP_LINGER, 1000).
+%% How long a socket that was just started waits for its first lease.
+-define(FIRST_LEASE_TIMEOUT, 1000).
+%% How long stop/1 waits for a socket to stop.
+-define(STOP_TIMEOUT, 1000).
 
 -record(route, {
     ref :: reference(),
@@ -80,7 +84,7 @@
 -record(pending, {
     ref :: reference(),
     socket :: backend_socket(),
-    assoc_id :: gen_sctp:assoc_id(),
+    assoc_id :: gen_sctp:assoc_id() | undefined,
     info :: esock:peer_info(),
     timer :: reference() | undefined,
     peer_ref = undefined :: reference() | undefined,
@@ -103,7 +107,8 @@
     errors = [] :: [{inet:ip_address(), term()}],
     canceled = false :: boolean(),
     started = false :: boolean(),
-    async = undefined :: esock_socket_api:async_info() | undefined
+    async = undefined :: esock_socket_api:async_info() | undefined,
+    connector = undefined :: pid() | undefined
 }).
 
 -record(state, {
@@ -119,20 +124,27 @@
     pending_order :: queue:queue(reference()),
     unmatched_count = 0 :: non_neg_integer(),
     connects = [] :: [#connect{}],
-    stop_timer = undefined :: {reference(), reference()} | undefined
+    stop_timer = undefined :: {reference(), reference() | undefined} | undefined
 }).
 
--type backend() :: gen_sctp | socket | tcp.
+-type protocol() :: sctp | tcp.
+-type backend() :: gen_sctp | socket | tcp | gen_tcp.
 %% Dialyzer retains unions with distinct tuple tags. Separate backend and
 %% socket arguments (or fields of the same record) lose that correlation.
 %% The gen_sctp tag covers both backends with the gen_sctp API: kernel SCTP,
-%% and SCTP emulated over TCP.
+%% and SCTP emulated over TCP. The gen_tcp tag covers a TCP listener and
+%% the connections it accepts or makes, each of which has its own socket.
 -type gen_sctp_socket() :: {gen_sctp, esock_gen_sctp:socket()}.
 -type socket_api_socket() :: {socket, socket:socket()}.
--type backend_socket() :: gen_sctp_socket() | socket_api_socket().
--type key() :: {unique, reference()} | {sctp, backend(), [inet:ip_address()], inet:port_number()}.
+-type gen_tcp_listener() :: {gen_tcp, esock_gen_tcp:listener()}.
+-type gen_tcp_socket() :: {gen_tcp, gen_tcp:socket()}.
+-type backend_socket() ::
+    gen_sctp_socket() | socket_api_socket() | gen_tcp_listener() | gen_tcp_socket().
+-type key() ::
+    {unique, reference()} | {protocol(), backend(), [inet:ip_address()], inet:port_number()}.
 -type config(Backend) :: #{
     key := key(),
+    protocol := protocol(),
     backend := Backend,
     local_addrs := nonempty_list(inet:ip_address()),
     local_port := inet:port_number(),
@@ -140,7 +152,8 @@
     pending_timeout := pos_integer() | infinity,
     max_pending := pos_integer() | infinity,
     start_listening := boolean(),
-    reject_unmatched := boolean()
+    reject_unmatched := boolean(),
+    stop_linger := non_neg_integer()
 }.
 -type config() :: config(backend()).
 -type gen_sctp_state() :: #state{
@@ -154,7 +167,13 @@
     config :: config(socket),
     pending :: #{reference() => #pending{socket :: socket_api_socket(), assoc_id :: integer()}}
 }.
--type state() :: gen_sctp_state() | socket_state().
+-type gen_tcp_state() :: #state{
+    socket :: gen_tcp_listener(),
+    config :: config(gen_tcp),
+    pending :: #{reference() => #pending{socket :: gen_tcp_socket(), assoc_id :: undefined}},
+    connects :: [#connect{async :: undefined}]
+}.
+-type state() :: gen_sctp_state() | socket_state() | gen_tcp_state().
 -type result() :: ok | {error, term()}.
 
 -spec start_link(config()) -> {ok, pid()} | ignore | {error, term()}.
@@ -168,9 +187,11 @@ normalize_config(Options) when is_map(Options) ->
     SocketOptions = maps:get(socket_options, Options, []),
     PendingTimeout = maps:get(pending_timeout, Options, ?DEFAULT_PENDING_TIMEOUT),
     MaxPending = maps:get(max_pending, Options, ?DEFAULT_MAX_PENDING),
-    Backend = maps:get(backend, Options, esock_gen_sctp:default_backend()),
+    Protocol = maps:get(protocol, Options, sctp),
+    Backend = maps:get(backend, Options, default_backend(Protocol)),
     StartListening = maps:get(start_listening, Options, true),
     RejectUnmatched = maps:get(reject_unmatched, Options, false),
+    StopLinger = maps:get(stop_linger, Options, ?DEFAULT_STOP_LINGER),
     case
         normalize_local_config(
             LocalAddrs0,
@@ -178,9 +199,11 @@ normalize_config(Options) when is_map(Options) ->
             SocketOptions,
             PendingTimeout,
             MaxPending,
+            Protocol,
             Backend,
             StartListening,
-            RejectUnmatched
+            RejectUnmatched,
+            StopLinger
         )
     of
         {ok, LocalAddrs} ->
@@ -189,10 +212,11 @@ normalize_config(Options) when is_map(Options) ->
                     Key =
                         case LocalPort of
                             0 -> {unique, make_ref()};
-                            _ -> {sctp, Backend, LocalAddrs, LocalPort}
+                            _ -> {Protocol, Backend, LocalAddrs, LocalPort}
                         end,
                     Config = #{
                         key => Key,
+                        protocol => Protocol,
                         backend => Backend,
                         local_addrs => LocalAddrs,
                         local_port => LocalPort,
@@ -200,7 +224,8 @@ normalize_config(Options) when is_map(Options) ->
                         pending_timeout => PendingTimeout,
                         max_pending => MaxPending,
                         start_listening => StartListening,
-                        reject_unmatched => RejectUnmatched
+                        reject_unmatched => RejectUnmatched,
+                        stop_linger => StopLinger
                     },
                     {ok, Key, Config};
                 false ->
@@ -212,10 +237,16 @@ normalize_config(Options) when is_map(Options) ->
 normalize_config(Options) ->
     {error, {invalid_socket_options, Options}}.
 
+%% Only SCTP has a choice of backend, which the application environment
+%% makes. An unknown protocol is rejected with the other options.
+default_backend(sctp) -> esock_gen_sctp:default_backend();
+default_backend(_Protocol) -> gen_tcp.
+
 -spec backend_supported(backend()) -> boolean().
 backend_supported(gen_sctp) -> true;
 backend_supported(tcp) -> true;
-backend_supported(socket) -> esock_socket_api:supported().
+backend_supported(socket) -> esock_socket_api:supported();
+backend_supported(gen_tcp) -> true.
 
 acquire(Pid, Owner, Config) ->
     call(Pid, {acquire, Owner, Config}).
@@ -233,7 +264,7 @@ already forgotten it.
 -spec stop(pid()) -> ok.
 stop(Pid) ->
     try
-        gen_server:stop(Pid, normal, ?STOP_LINGER)
+        gen_server:stop(Pid, normal, ?STOP_TIMEOUT)
     catch
         exit:_Reason -> ok
     end.
@@ -275,7 +306,7 @@ init(Config) ->
             %% A socket that is never leased stops by itself, so a caller
             %% that fails between start and acquire cannot leave the port
             %% bound by a process nothing refers to.
-            {ok, maybe_schedule_stop(rearm(State))};
+            {ok, maybe_schedule_stop(?FIRST_LEASE_TIMEOUT, rearm(State))};
         {error, Reason} ->
             {stop, Reason}
     end.
@@ -479,6 +510,18 @@ handle_info(
     #state{socket = {socket, Socket}} = State0
 ) ->
     {noreply, handle_socket_message(Message, State0)};
+handle_info({esock_gen_tcp, accepted, Socket}, #state{socket = {gen_tcp, _Listener}} = State0) ->
+    {noreply, tcp_accepted(Socket, State0)};
+handle_info(
+    {esock_gen_tcp, connected, Connector, Socket},
+    #state{socket = {gen_tcp, _Listener}} = State0
+) ->
+    {noreply, tcp_connected(Connector, Socket, State0)};
+handle_info(
+    {esock_gen_tcp, connect_failed, Connector, Reason},
+    #state{socket = {gen_tcp, _Listener}} = State0
+) ->
+    {noreply, tcp_connect_failed(Connector, Reason, State0)};
 handle_info({pending_timeout, PendingRef, Phase}, State0) ->
     {noreply, pending_timed_out(PendingRef, Phase, State0)};
 handle_info(
@@ -486,6 +529,14 @@ handle_info(
     #state{socket = {gen_sctp, Socket}} = State
 ) ->
     {stop, {shutdown, {socket_closed, Reason}}, State};
+%% A listening socket or acceptor that exits stops the socket. A connector
+%% that exits before it reports has failed, or was killed because its
+%% connect was cancelled. Connections this process closed exit here too.
+handle_info({'EXIT', From, Reason}, #state{socket = {gen_tcp, Listener}} = State0) ->
+    case esock_gen_tcp:member(From, Listener) of
+        true -> {stop, {shutdown, {socket_closed, Reason}}, State0};
+        false -> {noreply, tcp_connect_failed(From, Reason, State0)}
+    end;
 handle_info(
     {stop_if_unused, StopRef},
     #state{stop_timer = {StopRef, _TimerRef}, leases = Leases} = State
@@ -531,9 +582,11 @@ normalize_local_config(
     SocketOptions,
     PendingTimeout,
     MaxPending,
+    Protocol,
     Backend,
     StartListening,
-    RejectUnmatched
+    RejectUnmatched,
+    StopLinger
 ) when
     ?IS_PROPER_LIST(LocalAddrs0),
     LocalAddrs0 =/= [],
@@ -541,16 +594,20 @@ normalize_local_config(
     0 =< LocalPort,
     LocalPort =< 65535,
     ?IS_PROPER_LIST(SocketOptions),
-    (Backend =:= gen_sctp orelse Backend =:= socket orelse Backend =:= tcp),
+    (Protocol =:= sctp andalso
+        (Backend =:= gen_sctp orelse Backend =:= socket orelse Backend =:= tcp)) orelse
+        (Protocol =:= tcp andalso Backend =:= gen_tcp),
     is_boolean(StartListening),
     is_boolean(RejectUnmatched),
     (is_integer(PendingTimeout) andalso 0 < PendingTimeout) orelse PendingTimeout =:= infinity,
-    (is_integer(MaxPending) andalso 0 < MaxPending) orelse MaxPending =:= infinity
+    (is_integer(MaxPending) andalso 0 < MaxPending) orelse MaxPending =:= infinity,
+    is_integer(StopLinger),
+    0 =< StopLinger
 ->
     case normalize_addresses(LocalAddrs0) of
         {ok, LocalAddrs} ->
             case same_family(LocalAddrs) andalso valid_socket_options(SocketOptions) of
-                true -> {ok, LocalAddrs};
+                true -> bindable(Protocol, LocalAddrs);
                 false -> {error, {invalid_socket_options, SocketOptions}}
             end;
         {error, _} = Error ->
@@ -562,9 +619,11 @@ normalize_local_config(
     SocketOptions,
     PendingTimeout,
     MaxPending,
+    Protocol,
     Backend,
     StartListening,
-    RejectUnmatched
+    RejectUnmatched,
+    StopLinger
 ) ->
     {error,
         {invalid_socket_options, #{
@@ -573,10 +632,27 @@ normalize_local_config(
             socket_options => SocketOptions,
             pending_timeout => PendingTimeout,
             max_pending => MaxPending,
+            protocol => Protocol,
             backend => Backend,
             start_listening => StartListening,
-            reject_unmatched => RejectUnmatched
+            reject_unmatched => RejectUnmatched,
+            stop_linger => StopLinger
         }}}.
+
+%% A TCP socket binds one address. One bound to a wildcard address holds
+%% the port on every address, so the sockets for the other addresses could
+%% not bind it.
+bindable(tcp, [_, _ | _] = LocalAddrs) ->
+    case lists:any(fun is_wildcard/1, LocalAddrs) of
+        true -> {error, {invalid_socket_options, #{protocol => tcp, local_addrs => LocalAddrs}}};
+        false -> {ok, LocalAddrs}
+    end;
+bindable(_Protocol, LocalAddrs) ->
+    {ok, LocalAddrs}.
+
+is_wildcard({0, 0, 0, 0}) -> true;
+is_wildcard({0, 0, 0, 0, 0, 0, 0, 0}) -> true;
+is_wildcard(_Address) -> false.
 
 normalize_addresses(Addrs) ->
     try
@@ -663,12 +739,14 @@ valid_socket_options(Options) ->
 
 compatible(New, Existing) ->
     Keys = [
+        protocol,
         backend,
         local_addrs,
         local_port,
         pending_timeout,
         max_pending,
-        reject_unmatched
+        reject_unmatched,
+        stop_linger
     ],
     maps:with(Keys, New) =:= maps:with(Keys, Existing) andalso
         canonical_socket_options(New) =:= canonical_socket_options(Existing).
@@ -718,7 +796,8 @@ open(Config) ->
     case maps:get(backend, Config) of
         gen_sctp -> open_gen_sctp(gen_sctp, Config);
         tcp -> open_gen_sctp(esock_tcp, Config);
-        socket -> open_socket_api(Config)
+        socket -> open_socket_api(Config);
+        gen_tcp -> open_gen_tcp(Config)
     end.
 
 -spec open_gen_sctp(gen_sctp | esock_tcp, config(gen_sctp | tcp)) ->
@@ -768,6 +847,25 @@ open_socket_api(Config) ->
             {ok, {socket, Socket}, LocalAddrs, LocalPort};
         {error, _} = Error ->
             Error
+    end.
+
+%% A TCP socket opens its listening sockets when a lease first listens, so
+%% one that only makes outgoing connections does not listen.
+-spec open_gen_tcp(config(gen_tcp)) ->
+    {ok, gen_tcp_listener(), [inet:ip_address()], inet:port_number()} | {error, term()}.
+open_gen_tcp(Config) ->
+    LocalAddrs = maps:get(local_addrs, Config),
+    LocalPort = maps:get(local_port, Config),
+    Listener = esock_gen_tcp:new(),
+    case maps:get(start_listening, Config) of
+        true ->
+            Options = maps:get(socket_options, Config),
+            case esock_gen_tcp:listen(Listener, LocalAddrs, LocalPort, Options) of
+                {ok, Listening, Port} -> {ok, {gen_tcp, Listening}, LocalAddrs, Port};
+                {error, Reason} -> {error, {open, Reason}}
+            end;
+        false ->
+            {ok, {gen_tcp, Listener}, LocalAddrs, LocalPort}
     end.
 
 -spec socket_names(esock_gen_sctp:socket(), [inet:ip_address()], inet:port_number()) ->
@@ -1028,6 +1126,13 @@ connect_next(#connect{remaining = [Address | Rest]} = Connect0, State) ->
                 current = Address,
                 remaining = Rest
             }};
+        {connector, Connector} ->
+            {ok, Connect0#connect{
+                connector = Connector,
+                started = true,
+                current = Address,
+                remaining = Rest
+            }};
         {error, Reason} ->
             Error = {Address, Reason},
             connect_next(
@@ -1040,7 +1145,12 @@ connect_can_start(Connect, Connects, gen_sctp) ->
     not ambiguous_canceled_connect(Connect, Connects);
 connect_can_start(Connect, Connects, socket) ->
     not socket_connect_pending(Connects) andalso
-        not ambiguous_canceled_connect(Connect, Connects).
+        not ambiguous_canceled_connect(Connect, Connects);
+%% A new TCP connection to a peer can have the addresses and ports of a
+%% cancelled attempt to that peer, so it waits until the connector of the
+%% cancelled attempt, and with it its connection, is gone.
+connect_can_start(Connect, Connects, gen_tcp) ->
+    not ambiguous_canceled_connect(Connect, Connects).
 
 socket_connect_pending(Connects) ->
     lists:any(
@@ -1145,7 +1255,8 @@ contain(Fun) ->
         pid(),
         [esock:socket_option()]
     ) -> result();
-    (socket_api_socket(), integer(), pid(), [esock:socket_option()]) -> result().
+    (socket_api_socket(), integer(), pid(), [esock:socket_option()]) -> result();
+    (gen_tcp_socket(), undefined, pid(), [esock:socket_option()]) -> result().
 prepare_handoff({gen_sctp, Socket}, _AssocId, Owner, Options) ->
     PassiveOptions = proplists:delete(active, Options) ++ [{active, false}],
     case inet:setopts(Socket, PassiveOptions) of
@@ -1156,6 +1267,12 @@ prepare_handoff({socket, Socket}, _AssocId, Owner, Options) ->
     PassiveOptions = proplists:delete(active, Options),
     case esock_socket_api:setopts(Socket, PassiveOptions) of
         ok -> esock_socket_api:controlling_process(Socket, Owner);
+        {error, _} = Error -> Error
+    end;
+prepare_handoff({gen_tcp, Socket}, _AssocId, Owner, Options) ->
+    PassiveOptions = proplists:delete(active, Options) ++ [{active, false}],
+    case inet:setopts(Socket, PassiveOptions) of
+        ok -> gen_tcp:controlling_process(Socket, Owner);
         {error, _} = Error -> Error
     end.
 
@@ -1228,7 +1345,7 @@ route_association(AssocSocket, RemoteAddr, RemotePort, Change, State0) ->
                 )
             );
         false ->
-            queue_incoming(AssocSocket, Change, Info, State0)
+            queue_incoming(AssocSocket, AssocId, Info, State0)
     end.
 
 complete_connect(AssocSocket, Change, Info, Connect, State0) ->
@@ -1249,14 +1366,14 @@ complete_connect(AssocSocket, Change, Info, Connect, State0) ->
             State1
     end.
 
-queue_incoming(AssocSocket, Change, Info, State0) ->
+queue_incoming(AssocSocket, AssocId, Info, State0) ->
     PendingRef = make_ref(),
     Timeout = maps:get(pending_timeout, State0#state.config),
     Timer = start_pending_timer(Timeout, PendingRef, unmatched),
     Pending = #pending{
         ref = PendingRef,
         socket = AssocSocket,
-        assoc_id = Change#sctp_assoc_change.assoc_id,
+        assoc_id = AssocId,
         info = Info,
         timer = Timer
     },
@@ -1343,6 +1460,80 @@ association_failed(RemoteAddr, RemotePort, Change, State0) ->
             State0
     end.
 
+%% A TCP listener cannot refuse a connection, because the kernel completes
+%% the handshake before the connection is accepted. While no lease
+%% listens, a connection is reset at once instead, as kernel SCTP aborts
+%% an association. A connection whose peer has already gone is dropped.
+-spec tcp_accepted(gen_tcp:socket(), gen_tcp_state()) -> gen_tcp_state().
+tcp_accepted(Socket, #state{listening = false} = State) ->
+    ok = esock_gen_tcp:reset(Socket),
+    State;
+tcp_accepted(Socket, State) ->
+    case esock_gen_tcp:peer_info(Socket) of
+        {ok, Info} ->
+            queue_incoming({gen_tcp, Socket}, undefined, Info, State);
+        {error, _Reason} ->
+            ok = esock_gen_tcp:reset(Socket),
+            State
+    end.
+
+%% The connector holds the connection until it is told who gets it, so a
+%% connect that was cancelled meanwhile never reaches its owner.
+-spec tcp_connected(pid(), gen_tcp:socket(), gen_tcp_state()) -> gen_tcp_state().
+tcp_connected(Connector, Socket, State0) ->
+    case take_connect_by_connector(Connector, State0#state.connects) of
+        {value, #connect{canceled = false} = Connect, Connects} ->
+            State = State0#state{connects = Connects},
+            case esock_gen_tcp:peer_info(Socket) of
+                {ok, Info} ->
+                    maybe_demonitor(Connect#connect.monitor),
+                    Assoc = make_assoc({gen_tcp, Socket}, undefined, Info),
+                    ok = esock_gen_tcp:hand_over(
+                        Connector,
+                        Connect#connect.owner,
+                        Connect#connect.ref,
+                        {connected, Assoc, Info}
+                    ),
+                    State;
+                {error, Reason} ->
+                    ok = esock_gen_tcp:drop(Connector),
+                    retry_tcp_connect(Connect, Reason, State)
+            end;
+        {value, #connect{canceled = true}, _Connects} ->
+            ok = esock_gen_tcp:drop(Connector),
+            State0;
+        false ->
+            ok = esock_gen_tcp:drop(Connector),
+            State0
+    end.
+
+%% A cancelled connect is kept until its connector exits, and then lets a
+%% new attempt to the same peer start.
+-spec tcp_connect_failed(pid() | port(), term(), gen_tcp_state()) -> gen_tcp_state().
+tcp_connect_failed(Connector, Reason, State0) ->
+    case take_connect_by_connector(Connector, State0#state.connects) of
+        {value, #connect{canceled = true}, Connects} ->
+            maybe_start_queued(State0#state{connects = Connects});
+        {value, Connect, Connects} ->
+            retry_tcp_connect(Connect, Reason, State0#state{connects = Connects});
+        false ->
+            State0
+    end.
+
+retry_tcp_connect(Connect0, Reason, State0) ->
+    Retry = Connect0#connect{
+        connector = undefined,
+        errors = [{Connect0#connect.current, Reason} | Connect0#connect.errors]
+    },
+    case connect_next(Retry, State0) of
+        {ok, Connect} ->
+            State0#state{connects = [Connect | State0#state.connects]};
+        {error, ConnectReason} ->
+            maybe_demonitor(Connect0#connect.monitor),
+            Connect0#connect.owner ! {esock, Connect0#connect.ref, {error, ConnectReason}},
+            State0
+    end.
+
 peer_info(Socket, RemoteAddr, RemotePort, Change, State) ->
     AssocId = Change#sctp_assoc_change.assoc_id,
     {RemoteAddrs, ActualRemotePort} = names(
@@ -1395,7 +1586,19 @@ names({socket, Socket}, Function, AssocId, DefaultAddrs, DefaultPort) ->
     (gen_sctp_socket(), gen_sctp:assoc_id(), esock:peer_info()) ->
         #esock_assoc_ref{backend :: gen_sctp, socket :: esock_gen_sctp:socket()};
     (socket_api_socket(), integer(), esock:peer_info()) ->
-        #esock_assoc_ref{backend :: socket, socket :: socket:socket(), assoc_id :: integer()}.
+        #esock_assoc_ref{backend :: socket, socket :: socket:socket(), assoc_id :: integer()};
+    (gen_tcp_socket(), undefined, esock:peer_info()) ->
+        #esock_assoc_ref{backend :: gen_tcp, socket :: gen_tcp:socket(), assoc_id :: undefined}.
+make_assoc({gen_tcp, Socket}, undefined, Info) ->
+    #esock_assoc_ref{
+        backend = gen_tcp,
+        socket = Socket,
+        assoc_id = undefined,
+        local_addrs = maps:get(local_addrs, Info),
+        local_port = maps:get(local_port, Info),
+        remote_addrs = maps:get(remote_addrs, Info),
+        remote_port = maps:get(remote_port, Info)
+    };
 make_assoc({Backend, Socket}, AssocId, Info) ->
     #esock_assoc_ref{
         backend = Backend,
@@ -1449,6 +1652,9 @@ take_route(Ref, Routes) ->
 
 take_connect(Ref, Connects) ->
     take_first(fun(Connect) -> Connect#connect.ref =:= Ref end, Connects).
+
+take_connect_by_connector(Connector, Connects) ->
+    take_first(fun(Connect) -> Connect#connect.connector =:= Connector end, Connects).
 
 take_first(Predicate, List) ->
     take_first(Predicate, List, []).
@@ -1565,40 +1771,73 @@ cancel_matching_connects(Predicate, State) ->
     ),
     State#state{connects = Connects}.
 
-maybe_schedule_stop(#state{leases = Leases, stop_timer = undefined} = State) when
+maybe_schedule_stop(State) ->
+    maybe_schedule_stop(maps:get(stop_linger, State#state.config), State).
+
+maybe_schedule_stop(Linger, #state{leases = Leases, stop_timer = undefined} = State) when
     map_size(Leases) =:= 0
 ->
     StopRef = make_ref(),
-    TimerRef = erlang:send_after(?STOP_LINGER, self(), {stop_if_unused, StopRef}),
-    State#state{stop_timer = {StopRef, TimerRef}};
-maybe_schedule_stop(State) ->
+    State#state{stop_timer = {StopRef, start_stop_timer(Linger, StopRef)}};
+maybe_schedule_stop(_Linger, State) ->
     State.
+
+%% Without a linger the socket stops once it has handled the messages it
+%% holds already, so a caller that releases its last lease and then opens
+%% the port again, with other options too, gets a new socket.
+start_stop_timer(0, StopRef) ->
+    self() ! {stop_if_unused, StopRef},
+    undefined;
+start_stop_timer(Linger, StopRef) ->
+    erlang:send_after(Linger, self(), {stop_if_unused, StopRef}).
 
 cancel_stop(#state{stop_timer = undefined} = State) ->
     State;
 cancel_stop(#state{stop_timer = {_StopRef, TimerRef}} = State) ->
-    erlang:cancel_timer(TimerRef),
+    cancel_timer(TimerRef),
     State#state{stop_timer = undefined}.
 
-sync_listening(#state{listening = Listening, listening_leases = Leases} = State) ->
+sync_listening(#state{listening = Listening, listening_leases = Leases} = State0) ->
     Enabled = map_size(Leases) > 0,
     case Enabled =:= Listening of
         true ->
-            {ok, State};
+            {ok, State0};
         false ->
-            case set_listening(State#state.socket, Enabled) of
-                ok -> {ok, State#state{listening = Enabled}};
+            case set_listening(Enabled, State0) of
+                {ok, State} -> {ok, State#state{listening = Enabled}};
                 {error, _} = Error -> Error
             end
     end.
 
--spec set_listening(backend_socket(), boolean()) -> result().
-set_listening({gen_sctp, Socket}, Enabled) -> esock_gen_sctp:listen(Socket, Enabled);
-set_listening({socket, Socket}, Enabled) -> socket:listen(Socket, Enabled).
+-spec set_listening(boolean(), state()) -> {ok, state()} | {error, term()}.
+set_listening(Enabled, #state{socket = {gen_sctp, Socket}} = State) ->
+    case esock_gen_sctp:listen(Socket, Enabled) of
+        ok -> {ok, State};
+        {error, _} = Error -> Error
+    end;
+set_listening(Enabled, #state{socket = {socket, Socket}} = State) ->
+    case socket:listen(Socket, Enabled) of
+        ok -> {ok, State};
+        {error, _} = Error -> Error
+    end;
+%% Once a TCP socket listens, it keeps its listening sockets and its port.
+%% tcp_accepted/2 resets the connections that arrive while no lease listens.
+set_listening(true, #state{socket = {gen_tcp, Listener}} = State) ->
+    Options = maps:get(socket_options, State#state.config),
+    LocalAddrs = State#state.local_addrs,
+    case esock_gen_tcp:listen(Listener, LocalAddrs, State#state.local_port, Options) of
+        {ok, Listening, LocalPort} ->
+            {ok, State#state{socket = {gen_tcp, Listening}, local_port = LocalPort}};
+        {error, _} = Error ->
+            Error
+    end;
+set_listening(false, #state{socket = {gen_tcp, _Listener}} = State) ->
+    {ok, State}.
 
 -spec rearm
     (gen_sctp_state()) -> gen_sctp_state();
-    (socket_state()) -> socket_state().
+    (socket_state()) -> socket_state();
+    (gen_tcp_state()) -> gen_tcp_state().
 rearm(#state{socket = {gen_sctp, Socket}} = State) ->
     case inet:setopts(Socket, [{active, once}]) of
         ok -> State;
@@ -1607,6 +1846,8 @@ rearm(#state{socket = {gen_sctp, Socket}} = State) ->
     end;
 rearm(#state{socket = {socket, Socket}} = State) ->
     ok = esock_socket_api:arm_listener(Socket),
+    State;
+rearm(#state{socket = {gen_tcp, _Listener}} = State) ->
     State.
 
 maybe_demonitor(undefined) ->
@@ -1679,6 +1920,14 @@ cancel_connect_record(
     %% uncertain. Keep the operation alive and consume its completion before
     %% another connect is started on this one-to-many socket.
     _ = esock_socket_api:abort(Socket, AssocId),
+    Connect#connect{monitor = undefined, canceled = true};
+cancel_connect_record(
+    {gen_tcp, _Listener}, #connect{monitor = Monitor, connector = Connector} = Connect
+) ->
+    maybe_demonitor(Monitor),
+    %% The connection goes down with its connector, and the connector's
+    %% exit removes the record.
+    exit(Connector, kill),
     Connect#connect{monitor = undefined, canceled = true}.
 
 -spec connect_init
@@ -1689,7 +1938,9 @@ cancel_connect_record(
         [esock:socket_option()]
     ) -> {ok, gen_sctp:assoc_id()} | {error, term()};
     (socket_state(), inet:ip_address(), inet:port_number(), [esock:socket_option()]) ->
-        esock_socket_api:connect_result().
+        esock_socket_api:connect_result();
+    (gen_tcp_state(), inet:ip_address(), inet:port_number(), [esock:socket_option()]) ->
+        {connector, pid()}.
 connect_init(#state{socket = {gen_sctp, Socket}}, Address, Port, Options) ->
     case esock_gen_sctp:connectx_init(Socket, [Address], Port, Options) of
         {error, enotsup} ->
@@ -1701,7 +1952,21 @@ connect_init(#state{socket = {gen_sctp, Socket}}, Address, Port, Options) ->
             Result
     end;
 connect_init(#state{socket = {socket, Socket}}, Address, Port, Options) ->
-    esock_socket_api:connect(Socket, Address, Port, Options).
+    esock_socket_api:connect(Socket, Address, Port, Options);
+%% An outgoing TCP connection is made from the lowest local address and the
+%% configured port, as an SCTP association is made from the port of its
+%% socket. With port 0 the kernel picks a port for each connection.
+connect_init(
+    #state{socket = {gen_tcp, _Listener}, config = Config} = State, Address, Port, Options
+) ->
+    {connector,
+        esock_gen_tcp:connect(
+            hd(State#state.local_addrs),
+            maps:get(local_port, Config),
+            Address,
+            Port,
+            maps:get(socket_options, Config) ++ Options
+        )}.
 
 -spec peeloff
     (gen_sctp_socket(), gen_sctp:assoc_id()) ->
@@ -1744,7 +2009,9 @@ abort({socket, Socket}, AssocId) ->
 close_socket({gen_sctp, Socket}) ->
     esock_gen_sctp:close(Socket);
 close_socket({socket, Socket}) ->
-    esock_socket_api:close(Socket).
+    esock_socket_api:close(Socket);
+close_socket({gen_tcp, Socket}) ->
+    esock_gen_tcp:close(Socket).
 
 -ifdef(TEST).
 -spec test_route([inet:ip_address()] | any, inet:port_number() | any) -> #route{}.

@@ -20,6 +20,7 @@ the key must identify exactly the callers that may share a socket, and
     prop_normalization_is_idempotent/0,
     prop_address_set_ignores_order_and_duplicates/0,
     prop_port_zero_is_never_shared/0,
+    prop_protocols_never_share_a_socket/0,
     prop_reserved_options_are_rejected/0,
     prop_out_of_range_address_is_rejected/0,
     prop_mixed_address_families_are_rejected/0,
@@ -155,6 +156,20 @@ prop_port_zero_is_never_shared() ->
             FirstCaller = key_of(Options),
             SecondCaller = key_of(Options),
             FirstCaller =/= SecondCaller
+        end
+    ).
+
+-doc """
+An SCTP and a TCP socket on the same local address set and port are two
+sockets, so callers of one are never handed the other.
+""".
+prop_protocols_never_share_a_socket() ->
+    ?FORALL(
+        {Addrs, Port},
+        {non_empty(list(esock_gen:ipv4())), integer(1, 65535)},
+        begin
+            Options = #{local_addrs => Addrs, local_port => Port},
+            key_of(Options#{protocol => sctp}) =/= key_of(Options#{protocol => tcp})
         end
     ).
 
@@ -445,6 +460,7 @@ ephemeral(_Key) -> false.
 public_options(Config) ->
     maps:with(
         [
+            protocol,
             backend,
             local_addrs,
             local_port,
@@ -452,7 +468,8 @@ public_options(Config) ->
             pending_timeout,
             max_pending,
             start_listening,
-            reject_unmatched
+            reject_unmatched,
+            stop_linger
         ],
         Config
     ).
@@ -525,9 +542,11 @@ near_miss_options() ->
                 socket_options,
                 pending_timeout,
                 max_pending,
+                protocol,
                 backend,
                 start_listening,
-                reject_unmatched
+                reject_unmatched,
+                stop_linger
             ]),
             oneof([
                 undefined,

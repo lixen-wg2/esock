@@ -1,12 +1,13 @@
 -module(esock).
 
 -moduledoc """
-Shared SCTP sockets with peer routing and direct association ownership.
+Shared SCTP and TCP sockets with peer routing and direct association ownership.
 
-A socket is shared by callers that use the same local address set and port.
-Incoming associations are matched once against registered peers. After an
-association is accepted, its peeled-off SCTP socket is controlled directly by
-the association owner; payload does not pass through the shared socket process.
+A socket is shared by callers that use the same protocol, local address set
+and port. Incoming associations and TCP connections are matched once against
+registered peers. After one is accepted, its own socket, the peeled-off SCTP
+socket or the TCP connection, is controlled directly by its owner; payload
+does not pass through the shared socket process.
 """.
 
 -include("esock.hrl").
@@ -63,17 +64,19 @@ the association owner; payload does not pass through the shared socket process.
 
 -type active_mode() :: false | true | once | pos_integer().
 %% The socket backend implements positive active counts without inet's limit.
--type socket_option() :: gen_sctp:option() | {active, active_mode()}.
+-type socket_option() :: gen_sctp:option() | gen_tcp:option() | {active, active_mode()}.
 
 -type socket_options() :: #{
-    backend => gen_sctp | socket | tcp,
+    protocol => sctp | tcp,
+    backend => gen_sctp | socket | tcp | gen_tcp,
     local_addrs => [address()],
     local_port => port_number(),
     socket_options => [socket_option()],
     pending_timeout => pos_integer() | infinity,
     max_pending => pos_integer() | infinity,
     start_listening => boolean(),
-    reject_unmatched => boolean()
+    reject_unmatched => boolean(),
+    stop_linger => non_neg_integer()
 }.
 
 -type peer_options() :: #{
@@ -97,13 +100,23 @@ the association owner; payload does not pass through the shared socket process.
     flags => [atom()]
 }.
 
--type peer_info() :: #{
+-type peer_info() :: sctp_peer_info() | tcp_peer_info().
+
+-type sctp_peer_info() :: #{
     local_addrs := [inet:ip_address()],
     local_port := port_number(),
     remote_addrs := [inet:ip_address()],
     remote_port := port_number(),
     inbound_streams := non_neg_integer(),
     outbound_streams := non_neg_integer()
+}.
+
+%% A TCP connection has one address at each end and no streams.
+-type tcp_peer_info() :: #{
+    local_addrs := [inet:ip_address()],
+    local_port := port_number(),
+    remote_addrs := [inet:ip_address()],
+    remote_port := port_number()
 }.
 
 -type association_info(Backend, Socket, AssocId) :: #{
@@ -120,9 +133,21 @@ the association owner; payload does not pass through the shared socket process.
 
 -type association_info() ::
     association_info(gen_sctp, esock_gen_sctp:socket(), gen_sctp:assoc_id())
-    | association_info(socket, socket:socket(), integer()).
+    | association_info(socket, socket:socket(), integer())
+    | tcp_association_info().
 
--type message_metadata() :: #{
+-type tcp_association_info() :: #{
+    backend := gen_tcp,
+    socket := gen_tcp:socket(),
+    local_addrs := [inet:ip_address()],
+    local_port := port_number(),
+    remote_addrs := [inet:ip_address()],
+    remote_port := port_number()
+}.
+
+-type message_metadata() :: sctp_message_metadata() | tcp_message_metadata().
+
+-type sctp_message_metadata() :: #{
     remote_addr := inet:ip_address() | undefined,
     remote_port := port_number(),
     stream := non_neg_integer(),
@@ -130,6 +155,11 @@ the association owner; payload does not pass through the shared socket process.
     context := non_neg_integer(),
     flags := [atom()],
     assoc_id := gen_sctp:assoc_id()
+}.
+
+-type tcp_message_metadata() :: #{
+    remote_addr := inet:ip_address(),
+    remote_port := port_number()
 }.
 
 -type decoded_message() ::
@@ -141,21 +171,33 @@ the association owner; payload does not pass through the shared socket process.
     | {event, term()}.
 
 -doc """
-Acquire a shared SCTP socket.
+Acquire a shared SCTP or TCP socket.
 
-Calls using the same non-zero local port and normalized local address set
-return leases on the same socket. Port zero always creates a new socket.
+Calls using the same protocol, non-zero local port and normalized local
+address set return leases on the same socket. Port zero always creates a new
+socket.
 """.
 -spec open(socket_options()) -> {ok, socket_ref()} | {error, term()}.
 open(Options) ->
     esock_registry:acquire(Options, self()).
 
--doc "Release this caller's lease on a shared socket.".
+-doc """
+Release this caller's lease on a shared socket.
+
+A socket whose last lease is released stays open for its `stop_linger`, in
+milliseconds, so that a lease taken in that time gets the same socket. With
+`stop_linger => 0` it stops at once.
+""".
 -spec release(socket_ref()) -> ok | {error, term()}.
 release(#esock_socket_ref{pid = Pid, lease = Lease}) ->
     esock_socket:release(Pid, Lease).
 
--doc "Set whether this lease accepts incoming SCTP associations.".
+-doc """
+Set whether this lease accepts incoming SCTP associations or TCP connections.
+
+A TCP socket opens its listening sockets the first time one of its leases
+listens, and then keeps them and its port until it stops.
+""".
 -spec listen(socket_ref(), boolean()) -> ok | {error, term()}.
 listen(#esock_socket_ref{pid = Pid, lease = Lease}, Enabled) when is_boolean(Enabled) ->
     esock_socket:listen(Pid, Lease, Enabled);
@@ -173,7 +215,7 @@ socket_id(#esock_socket_ref{pid = Pid}) ->
     Pid.
 
 -doc """
-Register an acceptor for a remote SCTP peer.
+Register an acceptor for a remote peer.
 
 The acceptor receives
 `{esock, PeerRef, {association, SocketRef, PendingRef, PeerInfo}}`.
@@ -189,7 +231,13 @@ register_peer(#esock_socket_ref{pid = Pid, lease = Lease}, Options) ->
 unregister_peer(#esock_socket_ref{pid = Pid, lease = Lease}, PeerRef) ->
     esock_socket:unregister_peer(Pid, Lease, PeerRef).
 
--doc "Start an asynchronous outgoing association.".
+-doc """
+Start an asynchronous outgoing association or TCP connection.
+
+It is made from the socket's port, so a peer can know that port in advance. A
+TCP connection uses the lowest of the socket's local addresses, and a port the
+kernel picks when the socket's port is 0.
+""".
 -spec connect(socket_ref(), connect_options()) -> {ok, reference()} | {error, term()}.
 connect(#esock_socket_ref{pid = Pid, lease = Lease}, Options) ->
     esock_socket:connect(Pid, Lease, Options, self()).
@@ -261,7 +309,9 @@ set_association_options(#esock_assoc_ref{backend = gen_sctp, socket = Socket}, O
 set_association_options(
     #esock_assoc_ref{backend = socket, socket = Socket, assoc_id = AssocId}, Options
 ) ->
-    esock_socket_api:association_setopts(Socket, AssocId, Options).
+    esock_socket_api:association_setopts(Socket, AssocId, Options);
+set_association_options(#esock_assoc_ref{backend = gen_tcp, socket = Socket}, Options) ->
+    inet:setopts(Socket, Options).
 
 -doc "Send on stream zero using the association's default send parameters.".
 -spec send(association(), binary()) -> ok | {error, term()}.
@@ -269,11 +319,18 @@ send(Assoc, Data) when is_binary(Data) ->
     #esock_assoc_ref{backend = Backend, socket = Socket, assoc_id = AssocId} = Assoc,
     case Backend of
         gen_sctp -> esock_gen_sctp:send(Socket, AssocId, 0, Data);
-        socket -> esock_socket_api:send(Socket, AssocId, Data)
+        socket -> esock_socket_api:send(Socket, AssocId, Data);
+        gen_tcp -> gen_tcp:send(Socket, Data)
     end.
 
--doc "Send SCTP data with per-message metadata.".
+-doc """
+Send SCTP data with per-message metadata.
+
+Returns `{error, enotsup}` for a TCP connection, which has no streams or PPIDs.
+""".
 -spec send(association(), send_options(), binary()) -> ok | {error, term()}.
+send(#esock_assoc_ref{backend = gen_tcp}, Options, Data) when is_map(Options), is_binary(Data) ->
+    {error, enotsup};
 send(#esock_assoc_ref{backend = Backend, socket = Socket, assoc_id = AssocId}, Options, Data) when
     is_map(Options), is_binary(Data)
 ->
@@ -299,7 +356,11 @@ send(#esock_assoc_ref{backend = Backend, socket = Socket, assoc_id = AssocId}, O
             )
     end.
 
--doc "Send SCTP data with the common stream, PPID, and flags metadata.".
+-doc """
+Send SCTP data with the common stream, PPID, and flags metadata.
+
+Returns `{error, enotsup}` for a TCP connection, which has no streams or PPIDs.
+""".
 -spec send(
     association(),
     non_neg_integer(),
@@ -307,6 +368,8 @@ send(#esock_assoc_ref{backend = Backend, socket = Socket, assoc_id = AssocId}, O
     [atom()],
     binary()
 ) -> ok | {error, term()}.
+send(#esock_assoc_ref{backend = gen_tcp}, _Stream, _PPID, _Flags, Data) when is_binary(Data) ->
+    {error, enotsup};
 send(
     #esock_assoc_ref{backend = Backend, socket = Socket, assoc_id = AssocId},
     Stream,
@@ -329,15 +392,31 @@ send(
             esock_socket_api:send(Socket, AssocId, Stream, PPID, 0, 0, Flags, Data)
     end.
 
--doc "Close a peeled association.".
+-doc "Close a peeled association or a TCP connection.".
 -spec close(association()) -> ok | {error, term()}.
 close(#esock_assoc_ref{backend = gen_sctp, socket = Socket}) ->
     esock_gen_sctp:close(Socket);
 close(#esock_assoc_ref{backend = socket, socket = Socket}) ->
-    esock_socket_api:close(Socket).
+    esock_socket_api:close(Socket);
+close(#esock_assoc_ref{backend = gen_tcp, socket = Socket}) ->
+    gen_tcp:close(Socket).
 
--doc "Return association metadata and the peeled socket.".
+-doc """
+Return association metadata and the peeled socket.
+
+For a TCP connection the socket is the connection, and there is no
+association id or stream count.
+""".
 -spec association_info(association()) -> association_info().
+association_info(#esock_assoc_ref{backend = gen_tcp} = Assoc) ->
+    #{
+        backend => gen_tcp,
+        socket => Assoc#esock_assoc_ref.socket,
+        local_addrs => Assoc#esock_assoc_ref.local_addrs,
+        local_port => Assoc#esock_assoc_ref.local_port,
+        remote_addrs => Assoc#esock_assoc_ref.remote_addrs,
+        remote_port => Assoc#esock_assoc_ref.remote_port
+    };
 association_info(#esock_assoc_ref{} = Assoc) ->
     #{
         backend => Assoc#esock_assoc_ref.backend,
@@ -351,8 +430,15 @@ association_info(#esock_assoc_ref{} = Assoc) ->
         outbound_streams => Assoc#esock_assoc_ref.outbound_streams
     }.
 
--doc "Decode a raw active-mode `gen_sctp` message for an association.".
+-doc """
+Decode a raw active-mode message for an association or a TCP connection.
+
+For a TCP connection, `{tcp_closed, Socket}` decodes to `{event, closed}`
+and `{tcp_error, Socket, Reason}` to `{event, {error, Reason}}`.
+""".
 -spec decode(association(), term()) -> {ok, decoded_message()} | ignore.
+decode(#esock_assoc_ref{backend = gen_tcp, socket = Socket} = Assoc, Message) ->
+    decode_tcp(Assoc, Socket, Message);
 decode(Assoc, Message) ->
     case decode_sctp(Assoc, Message) of
         {ok, {data, RemoteAddr, RemotePort, Info, Data}} ->
@@ -360,6 +446,19 @@ decode(Assoc, Message) ->
         Other ->
             Other
     end.
+
+decode_tcp(Assoc, Socket, {tcp, Socket, Data}) when is_binary(Data) ->
+    Metadata = #{
+        remote_addr => hd(Assoc#esock_assoc_ref.remote_addrs),
+        remote_port => Assoc#esock_assoc_ref.remote_port
+    },
+    {ok, {data, Metadata, Data}};
+decode_tcp(_Assoc, Socket, {tcp_closed, Socket}) ->
+    {ok, {event, closed}};
+decode_tcp(_Assoc, Socket, {tcp_error, Socket, Reason}) ->
+    {ok, {event, {error, Reason}}};
+decode_tcp(_Assoc, _Socket, _Message) ->
+    ignore.
 
 decode_data(RemoteAddr, RemotePort, Info, Data) ->
     Metadata = #{
@@ -373,7 +472,7 @@ decode_data(RemoteAddr, RemotePort, Info, Data) ->
     },
     {ok, {data, Metadata, Data}}.
 
--doc "Decode an active-mode message without allocating a metadata map.".
+-doc "Decode an active-mode SCTP message without allocating a metadata map.".
 -spec decode_sctp(association(), term()) -> {ok, decoded_sctp_message()} | ignore.
 decode_sctp(
     #esock_assoc_ref{backend = gen_sctp, socket = Socket},
