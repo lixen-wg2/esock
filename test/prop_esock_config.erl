@@ -26,6 +26,7 @@ the key must identify exactly the callers that may share a socket, and
     prop_normalize_config_never_crashes/0,
     prop_normalize_peer_accepts_exactly_the_documented_domain/0,
     prop_normalize_connect_requires_a_fixed_endpoint/0,
+    prop_reserved_connect_options_are_rejected/0,
     prop_compatible_is_an_equivalence/0,
     prop_equivalent_options_share_a_socket/0,
     prop_interacting_options_keep_their_order/0,
@@ -210,7 +211,16 @@ prop_normalize_peer_accepts_exactly_the_documented_domain() ->
     ?FORALL(
         {Addrs, Port, Acceptor},
         {
-            oneof([any, esock_gen:address_set(), [], not_a_list, [{300, 0, 0, 1}]]),
+            oneof([
+                any,
+                esock_gen:address_set(),
+                [],
+                not_a_list,
+                [{300, 0, 0, 1}],
+                [loopback],
+                unspecified_address_set(),
+                improper_address_list()
+            ]),
             oneof([any, integer(1, 65535), 0, -1, 65536, not_a_port]),
             oneof([self(), not_a_pid])
         },
@@ -228,18 +238,45 @@ prop_normalize_connect_requires_a_fixed_endpoint() ->
     ?FORALL(
         {Addrs, Port},
         {
-            oneof([any, esock_gen:address_set(), [], undefined]),
+            oneof([
+                any,
+                esock_gen:address_set(),
+                [],
+                undefined,
+                [loopback],
+                unspecified_address_set(),
+                improper_address_list()
+            ]),
             oneof([any, integer(1, 65535), 0, undefined])
         },
         begin
-            Expected =
-                is_list(Addrs) andalso Addrs =/= [] andalso
-                    is_integer(Port) andalso Port > 0,
+            Expected = valid_remote_addrs(Addrs) andalso is_integer(Port) andalso Port > 0,
             case esock_socket:normalize_connect(Addrs, Port, self(), []) of
                 {ok, _Normalized} -> Expected;
                 {error, _Reason} -> not Expected
             end
         end
+    ).
+
+-doc """
+The options esock reserves cannot be set for an outgoing association.
+
+They are applied to the shared socket, where they would change what every
+other lease receives.
+""".
+prop_reserved_connect_options_are_rejected() ->
+    ?FORALL(
+        {Endpoint, Options, Reserved},
+        {esock_gen:connect_options(), esock_gen:sctp_options(), esock_gen:reserved_option()},
+        matches_error(
+            invalid_connect_options,
+            esock_socket:normalize_connect(
+                maps:get(remote_addrs, Endpoint),
+                maps:get(remote_port, Endpoint),
+                self(),
+                Options ++ [Reserved]
+            )
+        )
     ).
 
 -doc """
@@ -435,19 +472,37 @@ valid_peer_port(any) -> true;
 valid_peer_port(Port) -> is_integer(Port) andalso Port > 0 andalso Port =< 65535.
 
 valid_peer_addrs(any) -> true;
-valid_peer_addrs(Addrs) -> is_list(Addrs) andalso Addrs =/= [] andalso in_range(Addrs).
+valid_peer_addrs(Addrs) -> valid_remote_addrs(Addrs).
 
-in_range(Addrs) ->
-    lists:all(
-        fun(Address) ->
-            is_tuple(Address) andalso
-                lists:all(
-                    fun(Part) -> is_integer(Part) andalso Part >= 0 andalso Part =< 255 end,
-                    tuple_to_list(Address)
-                )
-        end,
-        Addrs
+%% A non-empty proper list of addresses a peer can have.
+valid_remote_addrs(Addrs) ->
+    Addrs =/= [] andalso proper_list(Addrs) andalso lists:all(fun remote_address/1, Addrs).
+
+remote_address(loopback) ->
+    true;
+remote_address(Address) ->
+    is_tuple(Address) andalso
+        lists:all(
+            fun(Part) -> is_integer(Part) andalso Part >= 0 andalso Part =< 255 end,
+            tuple_to_list(Address)
+        ) andalso
+        lists:any(fun(Part) -> Part =/= 0 end, tuple_to_list(Address)).
+
+proper_list([]) -> true;
+proper_list([_ | Tail]) -> proper_list(Tail);
+proper_list(_Tail) -> false.
+
+%% An address set that also holds the unspecified address, in each of the
+%% forms a caller could write it.
+unspecified_address_set() ->
+    ?LET(
+        {Addrs, Unspecified},
+        {list(esock_gen:ipv4()), oneof([any, {0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}])},
+        Addrs ++ [Unspecified]
     ).
+
+improper_address_list() ->
+    exactly([{127, 0, 0, 1} | improper]).
 
 config() ->
     ?LET(
@@ -474,7 +529,19 @@ near_miss_options() ->
                 start_listening,
                 reject_unmatched
             ]),
-            oneof([undefined, -1, 0, "text", <<"bin">>, #{}, [], {a, b}, 1.5])
+            oneof([
+                undefined,
+                -1,
+                0,
+                "text",
+                <<"bin">>,
+                #{},
+                [],
+                {a, b},
+                1.5,
+                improper_address_list(),
+                exactly([{sctp_nodelay, true} | improper])
+            ])
         },
         #{Key => Value}
     ).

@@ -1,3 +1,6 @@
+%% `is_list/1` also accepts an improper list, which fails this guard.
+-define(IS_PROPER_LIST(Term), (is_list(Term) andalso length(Term) >= 0)).
+
 -record(esock_socket_ref, {
     pid :: pid(),
     lease :: reference()

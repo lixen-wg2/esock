@@ -16,9 +16,7 @@ acquire(Options, Owner) ->
     try gen_server:call(?MODULE, {acquire, Options, Owner}, infinity) of
         Reply -> Reply
     catch
-        exit:{noproc, _} -> {error, socket_stopping};
-        exit:{normal, _} -> {error, socket_stopping};
-        exit:{shutdown, _} -> {error, socket_stopping}
+        exit:{_Reason, {gen_server, call, _}} -> {error, socket_stopping}
     end.
 
 socket_down(Pid) ->
